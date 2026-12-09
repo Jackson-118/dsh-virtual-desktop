@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 (picture actually flows)
+
+- **Fixed: the panel could never show a picture.** Two independent bugs stacked:
+  1. The client read `status.capture`, but the host reports frames at `status.agent.capture` — so the client concluded "no capture" forever and never opened the stream.
+  2. `publishStreamFrame()` was defined *inside* `registerRoutes()`, while the frame decoder that calls it lives in `startCapture()` at apply scope. Every frame threw a `ReferenceError`, which the decoder's `catch` swallowed into `error: 'frame-decode-failed'`, so the stream stayed silent even though the helper was producing frames.
+  Verified end-to-end over real HTTP: 67 MJPEG frames in 6s, `/status` then reports `available: true`.
+- Green dot is **bound to the header `···` element** (immediately to its left, vertically centred) and re-measured every 120ms, so it follows that element through sidebar toggles and window resizes instead of sitting at a window-fixed offset.
+- Maximized state gets an **always-visible exit button** pinned to the right edge, vertically centred — the hover toolbar alone was not enough when the panel covers the whole window.
+
 ## 0.1.0 (visual + maximize + diagnostics round)
 
 - **Panel no longer looks like it sits behind the conversation.** The panel background came from `--dsw-alias-bg-layer-1`, which is translucent in the light theme, so chat text showed through the "screen" and read as "文字盖在窗口上面". The panel now paints an opaque `#14161b` frame with its own text colours, and the host wrapper carries `z-index: 2147483646`.

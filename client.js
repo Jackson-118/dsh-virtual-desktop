@@ -55,6 +55,20 @@ window.__ModuleLoader__.load({
 }
 .dsh-vd-btn svg{display:block;width:13px;height:13px;pointer-events:none}
 .dsh-vd-btn:hover{background:rgba(255,255,255,.14)}
+/* Fullscreen needs an always-visible exit: the hover toolbar is not enough
+   when the panel covers the whole window. Pinned to the right edge, vertical
+   centre, as asked. */
+.dsh-vd-maxexit{
+  position:absolute;right:0;top:50%;transform:translateY(-50%);
+  width:38px;height:64px;box-sizing:border-box;
+  border:0;border-radius:12px 0 0 12px;
+  display:none;align-items:center;justify-content:center;
+  background:rgba(18,20,26,.82);color:#fff;cursor:default;
+  opacity:.6;transition:opacity .16s ease,background-color .16s ease;
+}
+.dsh-vd-panel[data-maximized=true] .dsh-vd-maxexit{display:flex}
+.dsh-vd-maxexit:hover{opacity:1;background:rgba(34,38,48,.96)}
+.dsh-vd-maxexit svg{width:16px;height:16px;pointer-events:none}
 .dsh-vd-btn:focus-visible{outline:2px solid #4d6bfe;outline-offset:1px}
 .dsh-vd-handle{position:absolute;z-index:3;opacity:0;transition:opacity .14s ease;pointer-events:auto}
 .dsh-vd-panel:hover .dsh-vd-handle{opacity:1}
@@ -108,6 +122,7 @@ window.__ModuleLoader__.load({
       minLabel: '最小化虚拟桌面',
       maxLabel: '最大化虚拟桌面',
       restoreLabel: '还原虚拟桌面',
+      exitFullscreen: '退出全屏',
     }
 
     function candidates(name) {
@@ -301,6 +316,20 @@ window.__ModuleLoader__.load({
           // Two buttons only: maximize on the left, close on the right.
           toolbar.append(maxButton, closeButton)
 
+          // Always-visible exit for the maximized state (right edge, middle).
+          const maxExit = document.createElement('button')
+          maxExit.type = 'button'
+          maxExit.className = 'dsh-vd-maxexit'
+          maxExit.innerHTML = ICON_CLOSE
+          maxExit.title = TEXT.exitFullscreen
+          maxExit.setAttribute('aria-label', TEXT.exitFullscreen)
+          maxExit.addEventListener('pointerdown', (event) => event.stopPropagation())
+          on(maxExit, 'click', (event) => {
+            event.stopPropagation()
+            transition('close')
+          })
+          panel.append(maxExit)
+
           for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
             const handle = document.createElement('div')
             handle.className = 'dsh-vd-handle'
@@ -369,14 +398,49 @@ window.__ModuleLoader__.load({
             return areaRatio
           }
 
-          // The dot sits at a FIXED offset from the window's top-right corner,
-          // aligned with the header icon row. It deliberately does not follow
-          // the "···" or the sidebar toggle: anchoring to those made the dot
-          // visibly jump whenever the sidebar opened or closed.
+          // The dot is BOUND to the header "···" button: it sits immediately to
+          // its left, vertically centred on it, and follows that same element
+          // when the layout shifts (sidebar toggle, window resize). Binding to
+          // the element — rather than to a window offset, or re-picking the
+          // "rightmost ···" every second — is what stops it from sliding to a
+          // different spot.
+          let dotTarget = null
+
+          function findMoreButton() {
+            if (dotTarget !== null && dotTarget.isConnected) return dotTarget
+            dotTarget = null
+            const morePattern = /^(\.{2,3}|···|⋯|…)$/
+            let best = null
+            for (const root of deepRoots()) {
+              for (const node of root.querySelectorAll('button,[role=button],div[tabindex]')) {
+                if (host.contains(node) || dot.contains(node)) continue
+                const text = typeof node.textContent === 'string' ? node.textContent.trim() : ''
+                if (!morePattern.test(text)) continue
+                const rect = node.getBoundingClientRect()
+                if (rect.width < 8 || rect.width > 48 || rect.height < 8 || rect.height > 40) continue
+                if (rect.top < 20 || rect.top > 130) continue
+                if (rect.left < 0 || rect.left > window.innerWidth - 8) continue
+                // highest row wins; on the same row, take the rightmost one
+                if (best === null
+                  || rect.top < best.top - 6
+                  || (Math.abs(rect.top - best.top) <= 6 && rect.left > best.left)) {
+                  best = { node, top: rect.top, left: rect.left }
+                }
+              }
+            }
+            if (best !== null) dotTarget = best.node
+            return dotTarget
+          }
+
+          let chatViewCache = { at: 0, value: false }
+
           // Only show the dot on the chat/conversation view, never on the
           // plugins / marketplace / settings pages.
           function isChatView() {
+            const now = Date.now()
+            if (now - chatViewCache.at < 800) return chatViewCache.value
             const pattern = /发消息|描述你想要构建|ask anything|message/i
+            let found = false
             for (const root of deepRoots()) {
               for (const node of root.querySelectorAll('textarea,input,[contenteditable=true]')) {
                 const hint = [
@@ -384,10 +448,15 @@ window.__ModuleLoader__.load({
                 ].join(' ')
                 if (!pattern.test(hint)) continue
                 const rect = node.getBoundingClientRect()
-                if (rect.width > 120 && rect.height > 20 && rect.top >= 0 && rect.top < window.innerHeight) return true
+                if (rect.width > 120 && rect.height > 20 && rect.top >= 0 && rect.top < window.innerHeight) {
+                  found = true
+                  break
+                }
               }
+              if (found) break
             }
-            return false
+            chatViewCache = { at: now, value: found }
+            return found
           }
 
           function positionDot() {
@@ -398,15 +467,31 @@ window.__ModuleLoader__.load({
               dot.hidden = true
               return
             }
-            // Fixed from the top-right corner: no probing, no re-anchoring, so
-            // toggling the sidebar can never make it slide to another spot.
-            const right = Math.max(12, uiConfig.dotRight)
-            const top = Math.max(8, uiConfig.dotTop)
-            dot.style.left = Math.round(window.innerWidth - right - size) + 'px'
-            dot.style.top = Math.round(top) + 'px'
-            dot.dataset.anchor = 'fixed'
             dot.hidden = false
+            const node = findMoreButton()
+            let left
+            let top
+            if (node !== null) {
+              const rect = node.getBoundingClientRect()
+              left = rect.left - size - 6
+              top = rect.top + rect.height / 2 - size / 2
+            } else {
+              left = window.innerWidth - Math.max(12, uiConfig.dotRight) - size
+              top = Math.max(8, uiConfig.dotTop)
+            }
+            dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
+            dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
+            dot.dataset.anchor = node === null ? 'fallback' : 'more-button'
           }
+
+          // Follow the anchor continuously so a layout animation moves the dot
+          // together with the "···" instead of leaving it behind and snapping.
+          function dotTicker() {
+            if (stopped) return
+            if (document.visibilityState === 'visible') positionDot()
+            later(dotTicker, 120)
+          }
+          later(dotTicker, 120)
 
           let floatGeometry = null
 
@@ -693,7 +778,9 @@ window.__ModuleLoader__.load({
               // Frame pipeline: keep the MJPEG stream attached while the host is
               // producing frames, reattach when it goes quiet, show an explicit
               // placeholder when capture is genuinely unavailable.
-              const capture = status.capture
+              // The host nests frame state under `agent.capture`; also accept a
+              // flat `capture` so either shape works.
+              const capture = status.agent?.capture ?? status.capture
               const captureError = typeof capture?.error === 'string' ? capture.error : ''
               if (capture === undefined || capture === null) {
                 streamOn = false

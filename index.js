@@ -283,6 +283,34 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  const STREAM_BOUNDARY = 'dshvd'
+
+  // Pushes the newest frame into every open MJPEG response. This lives at apply
+  // scope on purpose: the frame decoder runs inside startCapture(), so a
+  // definition nested in registerRoutes() is unreachable from there and every
+  // frame throws a ReferenceError (which the decoder's catch turns into
+  // "frame-decode-failed", leaving the stream silently empty).
+  function publishStreamFrame() {
+    const frame = session.capture.frame
+    if (frame === null) return
+    // An open stream is itself demand: without this the idle watchdog would
+    // kill the helper 30s into a perfectly healthy stream.
+    if (session.capture.streams.size > 0) session.capture.lastHit = Date.now()
+    const head = Buffer.from(
+      '--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n',
+      'ascii',
+    )
+    for (const res of session.capture.streams) {
+      try {
+        res.write(head)
+        res.write(frame)
+        res.write('\r\n')
+      } catch {
+        session.capture.streams.delete(res)
+      }
+    }
+  }
+
   function startCapture() {
     if (session.disposed || session.capture.child !== null) return
     session.capture.error = null
@@ -774,29 +802,6 @@ export function apply(ctx, rawConfig) {
   // Continuous MJPEG stream. An <img src> pointing here renders natively in
   // Chromium at whatever rate frames arrive, which removes the per-frame HTTP
   // round trip that made the first version feel choppy.
-  const STREAM_BOUNDARY = 'dshvd'
-
-  function publishStreamFrame() {
-    const frame = session.capture.frame
-    if (frame === null) return
-    // An open stream is itself demand: without this the idle watchdog would
-    // kill the helper 30s into a perfectly healthy stream.
-    if (session.capture.streams.size > 0) session.capture.lastHit = Date.now()
-    const head = Buffer.from(
-      '--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n',
-      'ascii',
-    )
-    for (const res of session.capture.streams) {
-      try {
-        res.write(head)
-        res.write(frame)
-        res.write('\r\n')
-      } catch {
-        session.capture.streams.delete(res)
-      }
-    }
-  }
-
   route('GET', '/dsh-virtual-desktop/stream', async (req, res) => {
     session.capture.lastHit = Date.now()
     // The stream itself must start the capture helper: the client only attaches
