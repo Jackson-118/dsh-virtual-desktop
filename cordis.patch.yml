@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-virtual-desktop
+      name: '@manbaout-08/dsh-virtual-desktop'

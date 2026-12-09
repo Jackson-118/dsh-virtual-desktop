@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "title": "虚拟桌面",
+    "description": "在 DSH 右下角显示本机实时桌面小窗，支持拖动、缩放、独立全屏；AI 工具本版未注册。"
+  },
+  "ui": {
+    "noCapture": "本机抓屏不可用：未检测到可用的 PowerShell 抓屏助手，未显示任何模拟桌面画面。",
+    "areaLow": "面积不足：把小屏拖大一点（超过 33%）才可最大化。",
+    "areaReady": "面积已足够，可以最大化了。",
+    "fullscreenLayer": "独立全屏窗口不可用，已退回 DSH 内的全屏图层。",
+    "interrupted": "已中断 AI 操作，控制权交还给你。",
+    "dotLabel": "虚拟桌面：切换最小化",
+    "closeLabel": "收起虚拟桌面",
+    "minLabel": "最小化虚拟桌面",
+    "maxLabel": "最大化虚拟桌面"
+  }
+}

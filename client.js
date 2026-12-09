@@ -1,0 +1,686 @@
+/**
+ * Client half of dsh-virtual-desktop.
+ *
+ * Draws everything itself as fixed-position DOM (with a deep-shadow-root probe
+ * for the right-hand sidebar panel button), so no unverified slot name is
+ * required. The live screen is an <img> polling a loopback JPEG route; there
+ * is no WebRTC data plane in this version, and no model tool is registered.
+ */
+window.__ModuleLoader__.load({
+  id: '@manbaout-08/dsh-virtual-desktop',
+  factory(require) {
+    'use strict'
+
+    const CSS = `
+.dsh-vd-style-host{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none}
+.dsh-vd-panel{
+  position:fixed;z-index:2147483000;box-sizing:border-box;overflow:hidden;
+  border:0;border-radius:14px;
+  background:var(--dsw-alias-bg-layer-1,#202127);
+  box-shadow:0 3px 10px rgba(0,0,0,.18),0 18px 44px rgba(0,0,0,.28);
+  color:var(--dsw-alias-label-primary,#f3f4f6);
+  font-family:var(--dsw-font-family,'Microsoft YaHei UI','Segoe UI',system-ui,sans-serif);
+  -webkit-app-region:no-drag;touch-action:none;
+}
+.dsh-vd-frame{display:block;width:100%;height:100%;object-fit:fill;user-select:none;-webkit-user-drag:none;pointer-events:auto}
+.dsh-vd-frame[hidden],.dsh-vd-empty[hidden]{display:none}
+.dsh-vd-empty{
+  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  box-sizing:border-box;padding:18px;text-align:center;line-height:1.6;
+  font-size:12px;color:var(--dsw-alias-label-secondary,rgba(235,238,245,.68));
+  background:repeating-linear-gradient(45deg,rgba(128,128,128,.06) 0 9px,transparent 9px 18px);
+}
+.dsh-vd-strip{
+  position:absolute;left:0;right:0;top:0;height:16px;cursor:move;
+  opacity:0;transition:opacity .14s ease;
+  background:linear-gradient(to bottom,rgba(0,0,0,.42),rgba(0,0,0,0));
+}
+.dsh-vd-panel:hover .dsh-vd-strip,.dsh-vd-panel:focus-within .dsh-vd-strip{opacity:1}
+.dsh-vd-toolbar{
+  position:absolute;right:8px;top:8px;display:flex;gap:4px;
+  opacity:0;pointer-events:none;transition:opacity .14s ease;
+}
+.dsh-vd-panel:hover .dsh-vd-toolbar,.dsh-vd-toolbar:focus-within{opacity:1;pointer-events:auto}
+.dsh-vd-btn{
+  width:24px;height:24px;margin:0;padding:0;box-sizing:border-box;
+  display:grid;place-items:center;border:0;border-radius:6px;
+  background:rgba(28,32,40,.78);color:#f5f7fa;
+  font-family:inherit;font-size:13px;line-height:1;cursor:default;
+}
+.dsh-vd-btn:hover{background:rgba(52,58,70,.92)}
+.dsh-vd-btn:focus-visible{outline:2px solid #4d6bfe;outline-offset:1px}
+.dsh-vd-handle{position:absolute;z-index:2;opacity:0;transition:opacity .14s ease}
+.dsh-vd-panel:hover .dsh-vd-handle{opacity:1}
+.dsh-vd-handle[data-dir=n],.dsh-vd-handle[data-dir=s]{left:8px;right:8px;height:6px;cursor:ns-resize}
+.dsh-vd-handle[data-dir=n]{top:0}.dsh-vd-handle[data-dir=s]{bottom:0}
+.dsh-vd-handle[data-dir=w],.dsh-vd-handle[data-dir=e]{top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.dsh-vd-handle[data-dir=w]{left:0}.dsh-vd-handle[data-dir=e]{right:0}
+.dsh-vd-handle[data-dir=ne],.dsh-vd-handle[data-dir=nw],.dsh-vd-handle[data-dir=se],.dsh-vd-handle[data-dir=sw]{width:12px;height:12px}
+.dsh-vd-handle[data-dir=ne]{right:0;top:0;cursor:nesw-resize}
+.dsh-vd-handle[data-dir=nw]{left:0;top:0;cursor:nwse-resize}
+.dsh-vd-handle[data-dir=se]{right:0;bottom:0;cursor:nwse-resize}
+.dsh-vd-handle[data-dir=sw]{left:0;bottom:0;cursor:nesw-resize}
+.dsh-vd-dot{
+  position:fixed;z-index:2147483001;box-sizing:border-box;margin:0;padding:0;
+  border:0;border-radius:50%;cursor:default;-webkit-app-region:no-drag;
+  background:#8b9099;box-shadow:0 0 0 2px rgba(255,255,255,.22);
+  transition:background-color .16s ease,transform .12s ease,opacity .16s ease;
+}
+.dsh-vd-dot:hover{transform:scale(1.18)}
+.dsh-vd-dot[data-minimized=true]{background:#31c48d;box-shadow:0 0 0 3px rgba(49,196,141,.22)}
+.dsh-vd-dot:focus-visible{outline:2px solid #4d6bfe;outline-offset:2px}
+.dsh-vd-maxlayer{
+  position:fixed;inset:0;z-index:2147483002;background:#000;
+}
+.dsh-vd-maxlayer[hidden],.dsh-vd-panel[hidden],.dsh-vd-dot[hidden]{display:none}
+.dsh-vd-maximg{display:block;width:100%;height:100%;object-fit:fill}
+.dsh-vd-maxclose{
+  position:absolute;right:16px;top:16px;width:32px;height:32px;border:0;border-radius:8px;
+  background:rgba(24,28,36,.72);color:#fff;font-size:17px;line-height:1;cursor:default;
+}
+.dsh-vd-toast{
+  position:fixed;left:50%;bottom:64px;transform:translateX(-50%);
+  z-index:2147483003;max-width:min(420px,86vw);box-sizing:border-box;
+  padding:8px 14px;border-radius:8px;background:rgba(24,28,36,.9);color:#f5f7fa;
+  font-family:var(--dsw-font-family,'Microsoft YaHei UI','Segoe UI',system-ui,sans-serif);
+  font-size:12px;line-height:1.5;pointer-events:none;
+}
+@media (prefers-reduced-motion:reduce){
+  .dsh-vd-dot,.dsh-vd-btn,.dsh-vd-strip,.dsh-vd-toolbar,.dsh-vd-handle{transition:none!important}
+}
+`
+
+    const TEXT = {
+      noCapture: '本机抓屏不可用：未检测到可用的 PowerShell 抓屏助手，未显示任何模拟桌面画面。',
+      areaLow: '面积不足：把小屏拖大一点（超过 33%）才可最大化。',
+      areaReady: '面积已足够，可以最大化了。',
+      fullscreenLayer: '独立全屏窗口不可用，已退回 DSH 内的全屏图层。',
+      interrupted: '已中断 AI 操作，控制权交还给你。',
+      dotLabel: '虚拟桌面：切换最小化',
+      closeLabel: '收起虚拟桌面',
+      minLabel: '最小化虚拟桌面',
+      maxLabel: '最大化虚拟桌面',
+    }
+
+    function candidates(name) {
+      const list = []
+      try { list.push(new URL(name, document.baseURI).href) } catch {}
+      list.push('/' + name)
+      try { list.push(new URL('/' + name, window.location.origin).href) } catch {}
+      return list.filter((item, index) => list.indexOf(item) === index)
+    }
+
+    function parse(response) {
+      return response.text().then((text) => {
+        let data = null
+        try { data = JSON.parse(text) } catch {}
+        if (data === null) {
+          const fault = new Error(response.ok ? '宿主返回了无法解析的内容' : 'HTTP ' + response.status)
+          fault.status = response.status
+          throw fault
+        }
+        return data
+      })
+    }
+
+    async function get(name) {
+      for (const url of candidates(name)) {
+        let response
+        try {
+          response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+        } catch {
+          continue
+        }
+        if (response.status === 404 || response.status === 405) continue
+        return await parse(response)
+      }
+      throw new Error('宿主桥接未就绪，请重启 DSH 后重试')
+    }
+
+    async function post(name, payload) {
+      for (const url of candidates(name)) {
+        let response
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+            credentials: 'same-origin',
+            cache: 'no-store',
+          })
+        } catch {
+          continue
+        }
+        if (response.status === 404 || response.status === 405) continue
+        return await parse(response)
+      }
+      throw new Error('宿主桥接未就绪，请重启 DSH 后重试')
+    }
+
+    function deepRoots() {
+      const roots = [document]
+      const walk = (root) => {
+        for (const node of root.querySelectorAll('*')) {
+          const shadow = node.shadowRoot
+          if (shadow === null || shadow === undefined) continue
+          roots.push(shadow)
+          walk(shadow)
+        }
+      }
+      walk(document)
+      return roots
+    }
+
+    return {
+      apply(ctx) {
+        ctx.effect(() => {
+          const timers = new Set()
+          const listeners = []
+          const later = (fn, ms) => {
+            const id = setTimeout(() => {
+              timers.delete(id)
+              fn()
+            }, ms)
+            timers.add(id)
+            return id
+          }
+          const on = (target, type, fn, options) => {
+            target.addEventListener(type, fn, options)
+            listeners.push(() => target.removeEventListener(type, fn, options))
+          }
+
+          const ensureStyle = () => {
+            let style = document.getElementById('dsh-virtual-desktop-style')
+            if (style === null) {
+              style = document.createElement('style')
+              style.id = 'dsh-virtual-desktop-style'
+              style.textContent = CSS
+              document.head.append(style)
+            }
+            return style
+          }
+          ensureStyle()
+
+          let uiConfig = {
+            panelWidth: 360, panelHeight: 220, minPanelWidth: 240, minPanelHeight: 150,
+            maxPanelWidthRatio: 0.9, maxPanelHeightRatio: 0.9, panelRight: 24, panelBottom: 24,
+            areaGate: 0.33, statusIntervalMs: 1000, dotOffset: 18, dotSize: 10,
+            frameIntervalMs: 167,
+          }
+          let state = 'floating'
+          let prevState = 'floating'
+          let gateOpen = false
+          let areaRatio = 0
+          let controller = 'human'
+          let aiEnabled = false
+          let maximizeMode = null
+          let lastLocalChange = 0
+          let lastOpenRequest = -1
+          let stopped = false
+          let frameObjectUrl = null
+          let frameBusy = false
+          let lastMoveAt = 0
+          let drag = null
+
+          const host = document.createElement('div')
+          host.id = 'dsh-virtual-desktop-host'
+          host.className = 'dsh-vd-style-host'
+          document.body.append(host)
+
+          const panel = document.createElement('div')
+          panel.className = 'dsh-vd-panel'
+          panel.setAttribute('role', 'group')
+          panel.setAttribute('aria-label', '虚拟桌面')
+          host.append(panel)
+
+          const frame = document.createElement('img')
+          frame.className = 'dsh-vd-frame'
+          frame.alt = '本机实时桌面'
+          frame.draggable = false
+          frame.hidden = true
+          panel.append(frame)
+
+          const empty = document.createElement('div')
+          empty.className = 'dsh-vd-empty'
+          empty.textContent = TEXT.noCapture
+          panel.append(empty)
+
+          const strip = document.createElement('div')
+          strip.className = 'dsh-vd-strip'
+          panel.append(strip)
+
+          const toolbar = document.createElement('div')
+          toolbar.className = 'dsh-vd-toolbar'
+          panel.append(toolbar)
+
+          function makeButton(label, symbol) {
+            const button = document.createElement('button')
+            button.type = 'button'
+            button.className = 'dsh-vd-btn'
+            button.textContent = symbol
+            button.setAttribute('aria-label', label)
+            button.addEventListener('pointerdown', (event) => event.stopPropagation())
+            return button
+          }
+
+          const closeButton = makeButton(TEXT.closeLabel, '×')
+          const minButton = makeButton(TEXT.minLabel, '−')
+          const maxButton = makeButton(TEXT.maxLabel, '□')
+          closeButton.addEventListener('click', (event) => {
+            event.stopPropagation()
+            transition('close')
+          })
+          minButton.addEventListener('click', (event) => {
+            event.stopPropagation()
+            transition('min')
+          })
+          maxButton.addEventListener('click', (event) => {
+            event.stopPropagation()
+            transition('max')
+          })
+          toolbar.append(closeButton, minButton, maxButton)
+
+          for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+            const handle = document.createElement('div')
+            handle.className = 'dsh-vd-handle'
+            handle.dataset.dir = dir
+            handle.addEventListener('pointerdown', (event) => {
+              if (state !== 'floating') return
+              event.stopPropagation()
+              event.preventDefault()
+              startDrag(event, 'resize', dir)
+            })
+            panel.append(handle)
+          }
+
+          const dot = document.createElement('button')
+          dot.type = 'button'
+          dot.className = 'dsh-vd-dot'
+          dot.setAttribute('aria-label', TEXT.dotLabel)
+          dot.dataset.minimized = 'false'
+          document.body.append(dot)
+          on(dot, 'click', (event) => {
+            event.stopPropagation()
+            transition('dot')
+          })
+
+          const maxlayer = document.createElement('div')
+          maxlayer.className = 'dsh-vd-maxlayer'
+          maxlayer.hidden = true
+          const maximg = document.createElement('img')
+          maximg.className = 'dsh-vd-maximg'
+          maximg.alt = '本机实时桌面（全屏）'
+          const maxclose = document.createElement('button')
+          maxclose.type = 'button'
+          maxclose.className = 'dsh-vd-maxclose'
+          maxclose.textContent = '×'
+          maxclose.setAttribute('aria-label', TEXT.closeLabel)
+          maxlayer.append(maximg, maxclose)
+          document.body.append(maxlayer)
+          on(maxclose, 'click', () => transition('close'))
+
+          function toast(message) {
+            const old = document.querySelector('.dsh-vd-toast')
+            if (old !== null) old.remove()
+            const node = document.createElement('div')
+            node.className = 'dsh-vd-toast'
+            node.textContent = message
+            document.body.append(node)
+            later(() => node.remove(), 2400)
+          }
+
+          function placePanel() {
+            panel.style.width = Math.round(uiConfig.panelWidth) + 'px'
+            panel.style.height = Math.round(uiConfig.panelHeight) + 'px'
+            panel.style.left = Math.round(Math.max(0, window.innerWidth - uiConfig.panelRight - uiConfig.panelWidth)) + 'px'
+            panel.style.top = Math.round(Math.max(0, window.innerHeight - uiConfig.panelBottom - uiConfig.panelHeight)) + 'px'
+            panel.dataset.moved = 'false'
+            measure()
+          }
+
+          function measure() {
+            const rect = panel.getBoundingClientRect()
+            const viewport = Math.max(1, window.innerWidth * window.innerHeight)
+            areaRatio = Math.max(0, Math.min(1, (rect.width * rect.height) / viewport))
+            const next = areaRatio > uiConfig.areaGate
+            if (next !== gateOpen) {
+              gateOpen = next
+              if (gateOpen) toast(TEXT.areaReady)
+            }
+            return areaRatio
+          }
+
+          function sidebarAnchor() {
+            const pattern = /panel|sidebar|side-bar|workspace|session|chat|侧栏|面板|会话|工作区|收起|展开/i
+            let best = null
+            for (const root of deepRoots()) {
+              for (const node of root.querySelectorAll('button,[role=button],a,div[tabindex],[data-panel-toggle],[data-sidebar-toggle]')) {
+                if (host.contains(node) || dot.contains(node) || maxlayer.contains(node)) continue
+                const rect = node.getBoundingClientRect()
+                if (rect.width < 14 || rect.width > 96 || rect.height < 14 || rect.height > 96) continue
+                if (rect.left < window.innerWidth - 150 || rect.top > window.innerHeight * 0.55) continue
+                const label = [
+                  node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '',
+                  node.getAttribute('data-testid') ?? '', node.getAttribute('id') ?? '',
+                  typeof node.textContent === 'string' ? node.textContent.slice(0, 40) : '',
+                ].join(' ')
+                const matched = pattern.test(label)
+                const topRight = rect.top < 180 && rect.left > window.innerWidth - 120
+                if (!matched && !topRight) continue
+                const score = (matched ? 1000 : 0) + Math.round(window.innerWidth - rect.left) - Math.round(rect.top * 0.1)
+                if (best === null || score > best.score) best = { node, rect, score }
+              }
+            }
+            return best
+          }
+
+          function positionDot() {
+            const size = uiConfig.dotSize
+            dot.style.width = size + 'px'
+            dot.style.height = size + 'px'
+            const anchor = sidebarAnchor()
+            let left
+            let top
+            if (anchor !== null) {
+              left = anchor.rect.left - uiConfig.dotOffset - size
+              top = anchor.rect.top + anchor.rect.height / 2 - size / 2
+            } else {
+              const rect = panel.getBoundingClientRect()
+              left = Math.max(8, rect.right - size)
+              top = Math.max(8, rect.top - uiConfig.dotOffset - size)
+            }
+            dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
+            dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
+            dot.hidden = false
+            dot.dataset.anchor = anchor === null ? 'fallback' : 'panel-button'
+          }
+
+          function render() {
+            panel.hidden = state === 'sidebar' || state === 'minimized' || state === 'maximized'
+            maxlayer.hidden = state !== 'maximized' || maximizeMode !== 'layer'
+            if (!maxlayer.hidden && frameObjectUrl !== null) maximg.src = frameObjectUrl
+            dot.dataset.minimized = state === 'minimized' ? 'true' : 'false'
+            positionDot()
+          }
+
+          async function reportState() {
+            try {
+              const result = await post('dsh-virtual-desktop/state', { state, areaRatio, source: 'client' })
+              if (result !== null && typeof result.gateOpen === 'boolean') gateOpen = result.gateOpen
+            } catch {}
+          }
+
+          function applyState(next, trigger) {
+            if (next === state && trigger !== 'panel') return
+            const from = state
+            state = next
+            lastLocalChange = Date.now()
+            if ((from === 'maximized') !== (next === 'maximized')) {
+              post('dsh-virtual-desktop/maximize', { enabled: next === 'maximized' })
+                .then((result) => {
+                  maximizeMode = result?.mode ?? null
+                  if (next === 'maximized' && maximizeMode === null && from !== 'maximized') {
+                    toast(TEXT.fullscreenLayer)
+                    maximizeMode = 'layer'
+                  }
+                  render()
+                })
+                .catch(() => {})
+            }
+            if (next === 'maximized') maximizeMode = maximizeMode ?? 'layer'
+            render()
+            reportState()
+          }
+
+          /** Strict four-state transition table from design.md §8.2. */
+          function transition(trigger) {
+            if (state === 'floating') {
+              if (trigger === 'hover') return
+              if (trigger === 'close') return applyState('sidebar', trigger)
+              if (trigger === 'min') { prevState = 'floating'; return applyState('minimized', trigger) }
+              if (trigger === 'max') {
+                measure()
+                if (!gateOpen) { toast(TEXT.areaLow); return }
+                return applyState('maximized', trigger)
+              }
+              if (trigger === 'dot') { prevState = 'floating'; return applyState('minimized', trigger) }
+            } else if (state === 'sidebar') {
+              if (trigger === 'panel') return applyState('floating', trigger)
+              if (trigger === 'min' || trigger === 'dot') { prevState = 'sidebar'; return applyState('minimized', trigger) }
+              if (trigger === 'close') return applyState('floating', trigger)
+            } else if (state === 'minimized') {
+              if (trigger === 'dot' || trigger === 'panel') {
+                const back = prevState === 'minimized' || prevState === 'maximized' ? 'floating' : prevState
+                return applyState(back, trigger)
+              }
+            } else if (state === 'maximized') {
+              if (trigger === 'close') return applyState('floating', trigger)
+              if (trigger === 'min') { prevState = 'maximized'; return applyState('minimized', trigger) }
+            }
+          }
+
+          function startDrag(event, kind, dir) {
+            const rect = panel.getBoundingClientRect()
+            drag = {
+              kind, dir, id: event.pointerId,
+              x: event.clientX, y: event.clientY,
+              left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+              wasOpen: gateOpen,
+            }
+            try { panel.setPointerCapture(event.pointerId) } catch {}
+          }
+
+          function onMove(event) {
+            if (drag === null || event.pointerId !== drag.id) return
+            const dx = event.clientX - drag.x
+            const dy = event.clientY - drag.y
+            const maxW = Math.max(uiConfig.minPanelWidth, window.innerWidth * uiConfig.maxPanelWidthRatio)
+            const maxH = Math.max(uiConfig.minPanelHeight, window.innerHeight * uiConfig.maxPanelHeightRatio)
+            if (drag.kind === 'move') {
+              const left = Math.max(0, Math.min(window.innerWidth - drag.width, drag.left + dx))
+              const top = Math.max(0, Math.min(window.innerHeight - drag.height, drag.top + dy))
+              panel.style.left = Math.round(left) + 'px'
+              panel.style.top = Math.round(top) + 'px'
+              panel.dataset.moved = 'true'
+            } else {
+              let left = drag.left
+              let top = drag.top
+              let width = drag.width
+              let height = drag.height
+              if (drag.dir.includes('e')) width = Math.max(uiConfig.minPanelWidth, Math.min(maxW, drag.width + dx))
+              if (drag.dir.includes('s')) height = Math.max(uiConfig.minPanelHeight, Math.min(maxH, drag.height + dy))
+              if (drag.dir.includes('w')) {
+                width = Math.max(uiConfig.minPanelWidth, Math.min(maxW, drag.width - dx))
+                left = drag.left + drag.width - width
+              }
+              if (drag.dir.includes('n')) {
+                height = Math.max(uiConfig.minPanelHeight, Math.min(maxH, drag.height - dy))
+                top = drag.top + drag.height - height
+              }
+              panel.style.left = Math.round(left) + 'px'
+              panel.style.top = Math.round(top) + 'px'
+              panel.style.width = Math.round(width) + 'px'
+              panel.style.height = Math.round(height) + 'px'
+              panel.dataset.moved = 'true'
+            }
+            measure()
+            positionDot()
+          }
+
+          function endDrag(event) {
+            if (drag === null || event.pointerId !== drag.id) return
+            drag = null
+            measure()
+            reportState()
+            positionDot()
+          }
+
+          on(panel, 'pointerdown', (event) => {
+            if (state !== 'floating' || drag !== null) return
+            if (event.target.closest('.dsh-vd-btn,.dsh-vd-handle,.dsh-vd-toolbar')) return
+            if (gateOpen && event.target === frame) return
+            event.preventDefault()
+            startDrag(event, 'move', null)
+          })
+          on(document, 'pointermove', onMove)
+          on(document, 'pointerup', endDrag)
+          on(document, 'pointercancel', endDrag)
+          on(window, 'resize', () => {
+            if (panel.dataset.moved !== 'true') placePanel()
+            else measure()
+            positionDot()
+          })
+
+          // The right-hand sidebar panel button can be rebuilt by the shell;
+          // re-probe it on the same cadence as status instead of trusting a
+          // one-time query.
+          function watchPanelButton() {
+            const anchor = sidebarAnchor()
+            if (anchor !== null) {
+              if (anchor.node.dataset.dshVdPanelWired !== '1') {
+                anchor.node.dataset.dshVdPanelWired = '1'
+                on(anchor.node, 'click', () => {
+                  if (state === 'sidebar') transition('panel')
+                })
+              }
+            }
+            positionDot()
+          }
+
+          function sendInput(type, event) {
+            const rect = frame.getBoundingClientRect()
+            const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)))
+            const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / Math.max(1, rect.height)))
+            post('dsh-virtual-desktop/input', { source: 'human', type, x, y, button: 'left' }).catch(() => {})
+          }
+
+          function onHumanInput(event) {
+            if (controller !== 'ai' && !aiEnabled) return
+            if (event.type === 'pointerdown' && !panel.contains(event.target)) return
+            post('dsh-virtual-desktop/interrupt', { reason: 'human-input' }).catch(() => {})
+            controller = 'human'
+            aiEnabled = false
+            toast(TEXT.interrupted)
+          }
+
+          on(document, 'pointerdown', onHumanInput, true)
+          on(document, 'keydown', onHumanInput, true)
+
+          on(frame, 'pointerdown', (event) => {
+            if (!gateOpen || state !== 'floating') return
+            event.stopPropagation()
+            sendInput('down', event)
+          })
+          on(frame, 'pointerup', (event) => {
+            if (!gateOpen || state !== 'floating') return
+            sendInput('up', event)
+          })
+          on(frame, 'pointermove', (event) => {
+            if (!gateOpen || state !== 'floating') return
+            const now = Date.now()
+            if (now - lastMoveAt < 32) return
+            lastMoveAt = now
+            sendInput('move', event)
+          })
+
+          async function pollFrame() {
+            if (stopped) return
+            if (!frameBusy) {
+              frameBusy = true
+              try {
+                let blob = null
+                for (const url of candidates('dsh-virtual-desktop/frame')) {
+                  try {
+                    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+                    if (!response.ok) continue
+                    const type = response.headers.get('content-type') ?? ''
+                    if (!type.toLowerCase().includes('image/jpeg')) continue
+                    blob = await response.blob()
+                    if (blob.size > 0) break
+                    blob = null
+                  } catch {}
+                }
+                if (blob === null) throw new Error('no-frame')
+                const next = URL.createObjectURL(blob)
+                if (frameObjectUrl !== null) URL.revokeObjectURL(frameObjectUrl)
+                frameObjectUrl = next
+                frame.src = next
+                maximg.src = next
+                frame.hidden = false
+                empty.hidden = true
+              } catch {
+                frame.hidden = true
+                empty.hidden = false
+                empty.textContent = TEXT.noCapture
+              } finally {
+                frameBusy = false
+              }
+            }
+            later(pollFrame, Math.max(80, uiConfig.frameIntervalMs))
+          }
+
+          async function pollStatus() {
+            if (stopped) return
+            try {
+              const status = await get('dsh-virtual-desktop/status')
+              if (status === null || status.ok !== true) throw new Error('bad-status')
+              const incoming = status.ui?.config
+              if (incoming !== undefined && typeof incoming === 'object') {
+                const next = { ...uiConfig }
+                for (const key of Object.keys(uiConfig)) {
+                  if (typeof incoming[key] === typeof uiConfig[key]) next[key] = incoming[key]
+                }
+                uiConfig = next
+              }
+              gateOpen = status.injection?.gateOpen === true
+              areaRatio = typeof status.injection?.areaRatio === 'number' ? status.injection.areaRatio : areaRatio
+              controller = status.injection?.controller ?? 'human'
+              aiEnabled = status.injection?.aiEnabled === true
+              maximizeMode = status.maximize?.mode ?? null
+              const remote = status.state
+              if (remote !== state && Date.now() - lastLocalChange > 3000) {
+                state = ['floating', 'sidebar', 'minimized', 'maximized'].includes(remote) ? remote : state
+              }
+              // A model call to vd_desktop_open bumps a monotonic counter.
+              // Comparing the counter (not a boolean) means two calls in a row
+              // still raise the panel, and a stale first poll cannot retrigger.
+              const requested = status.ui?.openRequest
+              if (typeof requested === 'number' && requested !== lastOpenRequest) {
+                lastOpenRequest = requested
+                if (requested > 0) applyState('floating', 'host')
+              }
+            } catch {}
+            watchPanelButton()
+            render()
+            later(pollStatus, Math.max(250, uiConfig.statusIntervalMs))
+          }
+
+          placePanel()
+          render()
+          later(pollStatus, 0)
+          later(pollFrame, 0)
+
+          return () => {
+            stopped = true
+            for (const id of timers) clearTimeout(id)
+            timers.clear()
+            for (const remove of listeners.splice(0)) remove()
+            if (frameObjectUrl !== null) {
+              URL.revokeObjectURL(frameObjectUrl)
+              frameObjectUrl = null
+            }
+            panel.remove()
+            dot.remove()
+            maxlayer.remove()
+            host.remove()
+            document.querySelector('.dsh-vd-toast')?.remove()
+            document.getElementById('dsh-virtual-desktop-style')?.remove()
+            for (const node of document.querySelectorAll('[data-dsh-vd-panel-wired="1"]')) {
+              delete node.dataset.dshVdPanelWired
+            }
+          }
+        }, 'dsh-virtual-desktop: virtual desktop panel')
+      },
+    }
+  },
+})

@@ -1,0 +1,13 @@
+meta:
+  title: Virtual Desktop
+  description: A frameless live-screen panel in DSH with drag, resize and an independent fullscreen window. AI tools are not registered in this version.
+ui:
+  noCapture: Local capture unavailable: no usable PowerShell capture helper was detected; no simulated desktop image is shown.
+  areaLow: Area too small: enlarge the panel past 33% before maximizing.
+  areaReady: Area is large enough to maximize.
+  fullscreenLayer: Standalone fullscreen window unavailable; fell back to an in-DSH fullscreen layer.
+  interrupted: AI operation interrupted; control is back with you.
+  dotLabel: Virtual desktop: toggle minimize
+  closeLabel: Collapse virtual desktop
+  minLabel: Minimize virtual desktop
+  maxLabel: Maximize virtual desktop

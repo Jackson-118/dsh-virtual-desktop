@@ -1,0 +1,164 @@
+# dsh-virtual-desktop
+
+Windows 桌面端 DSH 插件：把**真实本机桌面**以 JPEG 帧搬进一个无边框圆角小窗，支持拖动、八向缩放、独立全屏窗口，以及受门控的本机输入注入。
+
+> 固定身份：npm 包名 `@manbaout-08/dsh-virtual-desktop`，仓库 `Jackson-118/dsh-virtual-desktop`，client bundle id 与包名逐字相同。市场条目请带 `dsh-plugin` topic。
+
+## 是什么
+
+宿主（DSH node service）起本机 PowerShell 助手抓屏，经**仅回环**的 `ctx.webServer` 路由把 JPEG 帧交给渲染进程；渲染进程自绘一个小窗和侧栏绿点。四态按 `floating → sidebar → minimized → maximized` 迁移：
+
+| 态 | 表现 | 操作 |
+| --- | --- | --- |
+| `floating` | 右下角无边框圆角小窗（默认 360×220），平时无按钮，hover 才出叉 / 最小化 / 最大化 | 整块可拖、四边四角可缩放；面积 ≤ 33% 时屏内鼠标不注入 |
+| `sidebar` | 小窗收起，只留侧栏面板按钮左侧的绿点（灰） | 点面板按钮展开；点绿点进最小化 |
+| `minimized` | 小窗完全隐藏，绿点亮绿 | 点绿点回到进入前的可见态 |
+| `maximized` | 另起一个占满物理屏幕的无边框置顶 WinForms 窗口显示桌面；不可用时退回 DSH 内 fixed 全屏图层 | 点叉关全屏窗回 `floating`；点最小化进 `minimized` |
+
+绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 探测右侧栏面板按钮，放在它**左方**（`left: rect.left - dotOffset - dotSize`，垂直居中）；探测不到就在小窗上方固定位置兜底显示，**不会出现不可见的控件**。
+
+**本版两处明确偏差**（相对立项卡的原始措辞）：
+
+1. **无 WebRTC**。宿主是 node service 进程，没有 `desktopCapturer` / wrtc；数据面改为 `PowerShell → JPEG → GET /frame → <img>` 轮询（默认约 6 fps，可调）。`wire-contract.md` 的 `/signal` 路由本版**不实现**。抓屏失败时显示「本机抓屏不可用」占位，**绝不伪造桌面画面**。
+2. **只有两个 UI 控制工具，没有注入工具**。注册 `vd_desktop_open` 与 `vd_desktop_status`：用户说「用虚拟桌面」或模型自主判定需要看桌面时，模型调 `vd_desktop_open` → host 递增 `openRequest` → client 轮询 `/status` 看到变化即浮出小屏；`vd_desktop_status` 供决策前探状态。两者**只改 UI、不动鼠标键盘**，因此不受 S4 的 `aiEnabled` 门控，但仍要求桌面端。鼠标键盘注入类工具（`vd_mouse_*` / `vd_scroll` / `vd_type_text` / `vd_key_press` / `vd_interrupt`）**本版不注册**，留后续版本；`status` 冷启动如实报告 `aiEnabled: false`。手动输入仍走 HTTP `/input`，受 S3 门控。
+
+## 安装
+
+仅支持 **Windows 桌面端**（`DeepSeek Harness.exe`）。`dsh web` / Linux / macOS 上所有路由返回 `501 desktop-only`，不会误调本机 API。
+
+```bash
+# 锁定精确版本（推荐，避免装到未来的不兼容版本）：
+dsh plugin --profile desktop add @manbaout-08/dsh-virtual-desktop@0.1.0
+```
+
+也可用 GitHub 源码按 tag 直装（tag 与版本号逐字一致）：
+
+```bash
+dsh plugin --profile desktop add github:Jackson-118/dsh-virtual-desktop#v0.1.0
+```
+
+更严格可把 `#v0.1.0` 换成 `#<sha>` 锁死 commit。注意 pnpm ≥10 会对 git 依赖的 `prepare` 要求显式授权；本包是纯 JS、无 `prepare`，通常不需授权，但若所在 profile 统一开启了构建门禁，按 pnpm 打印的确切包键写进该 profile 的 `pnpm-workspace.yaml`：
+
+```yaml
+allowBuilds:
+  '@manbaout-08/dsh-virtual-desktop': true
+```
+
+对源码可信的包授权等于允许安装脚本在本机执行；建议锁 commit（`github:Jackson-118/dsh-virtual-desktop#<sha>`）。装完重启一次 DSH。
+
+## 配置
+
+配置走 Standard-Schema 形态的 `Config`（默认值写进 schema）。本包为**零依赖**发布：若宿主能提供 Schemastery 实现，可直接替换同形的 `objectSchema`；当前为等价的最小 descriptor，`~standard.validate` 会对越界数值做钳制。所有部署相关值都是字段，未在实现里硬编码阈值常量。
+
+| 字段 | 默认 | 作用 |
+| --- | --- | --- |
+| `captureIntervalMs` | `167` | 抓屏间隔下限 / 客户端轮询间隔（约 6 fps） |
+| `captureQuality` | `72` | JPEG 质量 20–100 |
+| `captureScale` | `0.85` | 抓屏缩放 0.25–1 |
+| `captureTimeoutMs` | `5000` | 等首帧的最长时间 |
+| `captureIdleMs` | `30000` | 无请求多久后停抓屏助手 |
+| `inputCommandTimeoutMs` | `5000` | PowerShell 助手执行 / 退出等待上限 |
+| `panelWidth` / `panelHeight` | `360` / `220` | 小窗初始尺寸 |
+| `minPanelWidth` / `minPanelHeight` | `240` / `150` | 缩放下限 |
+| `maxPanelWidthRatio` / `maxPanelHeightRatio` | `0.9` / `0.9` | 缩放上限（视口比例） |
+| `panelRight` / `panelBottom` | `24` / `24` | 小窗右下角留白 |
+| `areaGate` | `0.33` | S3 面积门控，`areaRatio > areaGate` 才放开屏内鼠标与最大化 |
+| `statusIntervalMs` | `1000` | client 轮询 `/status` 的间隔（兜底同步） |
+| `dotOffset` / `dotSize` | `18` / `10` | 绿点相对面板按钮的间距与直径 |
+| `maxBodyBytes` / `inputQueueMax` | `65536` / `32` | 请求体上限与输入队列深度 |
+| `psExecutable` / `psExecutionPolicy` | `powershell.exe` / `Bypass` | 助手启动参数 |
+| `aiEnabled` | `false` | S4 默认关；只锁输入注入，不锁 `vd_desktop_open` / `vd_desktop_status` 的 UI 控制 |
+| `fullscreenEnabled` | `true` | 允许起独立全屏窗口 |
+| `loopbackOnly` | `true` | 拒绝非回环来源（S1） |
+
+路由（全部以 `/dsh-virtual-desktop/` 为前缀，仅 `127.0.0.1`）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `status` | 四态、门控、抓屏状态、构建版本、UI 配置同步 |
+| `GET` | `frame` | `image/jpeg` + `Cache-Control: no-store`；无帧时 `503 agent-offline` |
+| `POST` | `state` | client 上报 `{state, areaRatio}`，host 回 `gateOpen` |
+| `POST` | `ai/toggle` | 显式开关 AI 输入注入；本版没有注入类工具，保留给后续版本与人工调用 |
+| `POST` | `interrupt` | 人一动手立即停注入、清队列、`controller = human` |
+| `POST` | `input` | 归一化 0..1 坐标的鼠标 / 键盘注入；S3 / S4 / controller 三重门控 |
+| `POST` | `maximize` | `{enabled}` 起停独立全屏窗口 |
+
+非桌面端 `501 desktop-only`，方法不符 `405`，门控失败 `403`，字段错误 `400`。
+
+### 模型工具（本版两个）
+
+| 工具 | 参数 | 规范返回 | 说明 |
+| --- | --- | --- | --- |
+| `vd_desktop_open` | `{ reason?: string }` | `{ ok, state, error }`（成功 `state: 'floating'`） | 「用虚拟桌面」的触发入口：只递增 host 的 `openRequest`，client 轮询后浮出小屏；不做系统输入注入，不受 S4 门控，非桌面端返回 `desktop-only` |
+| `vd_desktop_status` | `{}` | `{ state, areaRatio, gateOpen, aiEnabled, screen }` | 决策前探状态；`screen` 为 `{ w, h, dpiScale }` |
+
+两者都由 `inject: ['webServer', 'tools']` 里的 `ctx.tools.register(defineTool(...))` 注册，与路由一起放进同一个 `ctx.effect` 串行清理。`@deepseek-ai/dsh-tools` 在 `peerDependencies` 与 `devDependencies` 双声明，范围 `>=0.2.0-rc.2 <0.3.0`（实测本机 DSH 内置 `0.2.2-rc.5`）。`output.render` 只把同一个规范值翻成模型可读文本，`execute` 遵守 `exec.signal`。
+
+**后续版本**才注册注入类工具：`vd_mouse_move` / `vd_mouse_click` / `vd_mouse_drag` / `vd_scroll` / `vd_type_text` / `vd_key_press` / `vd_interrupt`。它们的签名尚未真机确认，且 S4 默认关；当前 `/input` 只服务 client 的人类输入。
+
+## 验证
+
+无需安装依赖，三条静态检查即可在源码目录跑完：
+
+```bash
+node scripts/verify-bundle.mjs
+node --check index.js && node --check client.js && node --check scripts/verify-bundle.mjs
+python3 C:/Users/19172/.workbuddy/plugins/marketplaces/experts/plugins/dsh-plugin-builder/skills/dsh-plugin-builder/scripts/validate_plugin.py . --env
+```
+
+`verify-bundle.mjs` 会核对 client bundle id === 包名、patch 行引用包名、`files` 覆盖入口与三个 `.ps1` 助手，以及 `engines.dsh` 与 `dsh.compatibility.dsh` 逐字同值。PowerShell 助手语法可用本机解析器检查：
+
+```powershell
+$files = @('capture.ps1','input.ps1','fullscreen.ps1')
+foreach ($f in $files) {
+  $tokens = $null; $errors = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+  if ($errors.Count) { $errors | ForEach-Object { Write-Output $_.Message } }
+}
+```
+
+本机调试路径（沿用立项卡记录）：
+
+- DSH：`C:\DSH\DeepSeek Harness.exe`
+- 本机 node：`C:\DSH\resources\runtime\primary-runtime\dependencies\node\bin\node.exe`
+- 本机 pnpm：`C:\DSH\resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.cjs`
+- profile：`C:\Users\19172\.dsh\profiles\desktop`（pnpm workspace，nodeLinker hoisted）
+- 装法：在 profile 的 `package.json` 里写依赖并加进 `dsh.profile.bundles`，再执行
+  `node <pnpm.cjs> install --config.minimumReleaseAge=0`
+
+装完可只看层是否生效：**注意 `desktop` profile 由 Electron 独占管理，CLI 直接 `--profile desktop --dump-config` 会报 `profile "desktop" is managed exclusively by the Electron application`**。核验时请复制一份 profile 到临时 `DSH_HOME`，改名（例如 `dshvd`）后运行 `dsh --profile dshvd --dump-config`，输出应出现 `# == @manbaout-08/dsh-virtual-desktop` 与本包这一层。真机证据（截图、路由回执、`netstat` 只见回环）由 G4/G6 补；`assets/` 里的 `screenshot-floating.png` / `screenshot-fullscreen.png` 目前是**待替换的真实截图路径**，尚未拍图，禁止用 AI 生成图占位。
+
+## 卸载
+
+```bash
+dsh plugin --profile desktop remove @manbaout-08/dsh-virtual-desktop
+```
+
+重启 DSH 后小窗与绿点一并消失。插件卸载走同一个 `ctx.effect` 清理器，按「输入队列 → 全屏窗口 → 抓屏助手 → 路由注册」的顺序串行收尾，不会留下 PowerShell 子进程。
+
+## Compatibility
+
+- DSH `>=0.2.0-rc.2 <0.3.0`（`engines.dsh` 与 `dsh.compatibility.dsh` 双写同值）
+- profile: `desktop`
+- Node `>=20.18`
+- Windows x64，桌面端 `DeepSeek Harness.exe`
+
+## 边界与未验证项
+
+- **安全边界**：仅绑回环；抓屏数据与输入注入都不出本机。屏幕注入前 host 校验 `areaRatio > areaGate`，否则 `403 gate-closed`；人一动手发 `/interrupt`，当前输入子进程被杀、队列作废、generation 递增，旧任务即使跑完也会被丢弃。
+- **UIPI / 反作弊**：`input.ps1` 会检查前台窗口令牌是否已提权，遇到管理员窗口返回 `elevated-target` 并拒绝注入；**不碰网游反作弊场景**，不要把本插件用于此类目标。多显示器时坐标按主屏 `PrimaryScreen.Bounds` 换算。助手按 64 位进程布局编组 `SendInput`。
+- **全屏退化**：独立 WinForms 窗口起不来（无 PowerShell / 无 WinForms / 超时）时，host 返回 `mode: null`，client 自动改用 DSH 内 fixed 全屏图层并 toast 说明；这条退化路径尚未真机确认。
+- **侧栏探测**：按 aria-label / title / 位置启发式找面板按钮，不依赖未验证的 slot 名；不同 DSH 构建的图标标签可能变化，真机需确认一遍，失败时一定会显示兜底绿点。
+- **配置 schema**：当前使用内置的等价 Standard-Schema descriptor（零依赖）；与宿主 Schemastery 实现的并保存放方式留 G4 真机确认。
+- **engines 双写**：样例中无 `engines.dsh` 与 `compatibility.dsh` 并存的实证，真机 loader 是否重复校验留 G4；若冲突，以 `dsh.compatibility.dsh` 为准。
+- **已做的隔离真跑（非 GUI）**：在临时 `DSH_HOME` 的干净 profile 副本里 pnpm 离线安装成功，`--dump-config` 出现本包 layer 且无本包相关告警；再用本机 DSH exe 的 Node 运行时加载真实 `@deepseek-ai/dsh-tools@0.2.2-rc.5` 的 `defineTool`，对 `apply(fake ctx)` 跑 38 项检查全过——2 个工具注册、7 条路由、`/status` `/state` `/ai/toggle` `/input` 的回执与门控、`openRequest` 递增、`exec.signal` 中断、9 个 disposer 串行清理。这一步抓出并修复了「工具 schema 用了标准 JSON-Schema 的 `required: []` / `required:false`，被 dsh-tools author DSL 拒绝、导致整个 effect 挂载失败」的阻断 bug。三个 `.ps1` 通过 PowerShell Parser 语法解析（0 error），但**只做了语法解析，未真跑注入**。
+- **未验证（真 GUI）**：没有 DSH 桌面 GUI 进程参与；模型在真实会话里实际调用 `vd_desktop_open` / `vd_desktop_status`、`openRequest` 浮屏时序、`/frame` 返回真实 JPEG、`/maximize` 起独立 WinForms 窗口、`input.ps1` 实跑与 UIPI `elevated-target` 拒绝路径、client 侧绿点探测与真机截图均**未验证**。上述 38 项是 stub 上下文回执，不等于「已装上」或「已验证注入」。
+- **截图**：`screenshots.json` 目前只是真实文件名的占位，尚无真机截图。
+
+## License
+
+MIT
+
+---
+
+A frameless live-desktop panel for the DSH Windows desktop: PowerShell capture to JPEG over a loopback-only HTTP route, drag/resize, an independent fullscreen window, and gated local input injection. No WebRTC and no AI tool registration in this version.
