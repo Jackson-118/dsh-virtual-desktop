@@ -779,6 +779,9 @@ export function apply(ctx, rawConfig) {
   function publishStreamFrame() {
     const frame = session.capture.frame
     if (frame === null) return
+    // An open stream is itself demand: without this the idle watchdog would
+    // kill the helper 30s into a perfectly healthy stream.
+    if (session.capture.streams.size > 0) session.capture.lastHit = Date.now()
     const head = Buffer.from(
       '--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n',
       'ascii',
@@ -796,6 +799,10 @@ export function apply(ctx, rawConfig) {
 
   route('GET', '/dsh-virtual-desktop/stream', async (req, res) => {
     session.capture.lastHit = Date.now()
+    // The stream itself must start the capture helper: the client only attaches
+    // once a frame exists, so waiting for /frame here deadlocks (nothing pulls,
+    // nothing produces).
+    startCapture()
     res.writeHead(200, {
       'content-type': 'multipart/x-mixed-replace; boundary=' + STREAM_BOUNDARY,
       'cache-control': 'no-store, no-cache, must-revalidate',

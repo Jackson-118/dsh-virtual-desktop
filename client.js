@@ -694,17 +694,23 @@ window.__ModuleLoader__.load({
               // producing frames, reattach when it goes quiet, show an explicit
               // placeholder when capture is genuinely unavailable.
               const capture = status.capture
-              if (capture === undefined || capture === null || capture.available !== true) {
+              const captureError = typeof capture?.error === 'string' ? capture.error : ''
+              if (capture === undefined || capture === null) {
                 streamOn = false
-                showPlaceholder(typeof capture?.error === 'string' ? capture.error : '')
+                showPlaceholder('no-status')
+              } else if (captureError.length > 0) {
+                streamOn = false
+                showPlaceholder(captureError)
                 if (streamBroken) startPollFallback()
               } else {
+                // No error yet but possibly no frame yet: attach anyway, because
+                // opening the stream is what starts the capture helper.
                 const seq = typeof capture.seq === 'number' ? capture.seq : 0
                 if (seq !== lastCaptureSeq) {
                   lastCaptureSeq = seq
                   lastCaptureAt = Date.now()
                 }
-                const stale = Date.now() - lastCaptureAt > 6000
+                const stale = streamOn && Date.now() - lastCaptureAt > 6000
                 if (!streamOn || stale) {
                   streamOn = true
                   if (!streamBroken) attachStream()
