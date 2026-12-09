@@ -13,24 +13,27 @@ window.__ModuleLoader__.load({
     'use strict'
 
     const CSS = `
-.dsh-vd-style-host{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none}
+.dsh-vd-style-host{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483646}
 .dsh-vd-panel{
   position:fixed;z-index:2147483000;box-sizing:border-box;overflow:hidden;
   border:0;border-radius:14px;
   pointer-events:auto;cursor:default;
-  background:var(--dsw-alias-bg-layer-1,#202127);
-  box-shadow:0 3px 10px rgba(0,0,0,.18),0 18px 44px rgba(0,0,0,.28);
-  color:var(--dsw-alias-label-primary,#f3f4f6);
+  /* Opaque on purpose: a translucent layer let chat text bleed through the
+     "screen", which looked like the panel sat behind the conversation. */
+  background:#14161b;
+  box-shadow:0 3px 10px rgba(0,0,0,.28),0 18px 44px rgba(0,0,0,.42);
+  color:#e9ecf2;
   font-family:var(--dsw-font-family,'Microsoft YaHei UI','Segoe UI',system-ui,sans-serif);
   -webkit-app-region:no-drag;touch-action:none;
 }
+.dsh-vd-panel[data-maximized=true]{border-radius:0;box-shadow:none}
 .dsh-vd-frame{display:block;width:100%;height:100%;object-fit:fill;user-select:none;-webkit-user-drag:none;pointer-events:auto}
 .dsh-vd-frame[hidden],.dsh-vd-empty[hidden]{display:none}
 .dsh-vd-empty{
   position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
   box-sizing:border-box;padding:18px;text-align:center;line-height:1.6;
-  font-size:12px;color:var(--dsw-alias-label-secondary,rgba(235,238,245,.68));
-  background:repeating-linear-gradient(45deg,rgba(128,128,128,.06) 0 9px,transparent 9px 18px);
+  font-size:12px;color:#9aa3b2;
+  background:repeating-linear-gradient(45deg,rgba(255,255,255,.045) 0 9px,transparent 9px 18px);
 }
 .dsh-vd-strip{
   position:absolute;left:0;right:0;top:0;height:18px;cursor:move;
@@ -44,13 +47,14 @@ window.__ModuleLoader__.load({
 }
 .dsh-vd-panel:hover .dsh-vd-toolbar,.dsh-vd-toolbar:focus-within{opacity:1;pointer-events:auto}
 .dsh-vd-btn{
-  width:26px;height:26px;margin:0;padding:0;box-sizing:border-box;
-  display:grid;place-items:center;border:0;border-radius:6px;
-  background:transparent;color:#fff;
-  font-family:inherit;font-size:19px;font-weight:600;line-height:1;cursor:default;
-  text-shadow:0 1px 3px rgba(0,0,0,.85),0 0 2px rgba(0,0,0,.9);
+  width:28px;height:28px;margin:0;padding:0;box-sizing:border-box;
+  display:flex;align-items:center;justify-content:center;
+  border:0;border-radius:6px;background:transparent;color:#fff;
+  font-family:inherit;font-size:14px;line-height:1;cursor:default;
+  text-shadow:0 1px 3px rgba(0,0,0,.85);
 }
-.dsh-vd-btn:hover{background:rgba(0,0,0,.22)}
+.dsh-vd-btn svg{display:block;width:13px;height:13px;pointer-events:none}
+.dsh-vd-btn:hover{background:rgba(255,255,255,.14)}
 .dsh-vd-btn:focus-visible{outline:2px solid #4d6bfe;outline-offset:1px}
 .dsh-vd-handle{position:absolute;z-index:3;opacity:0;transition:opacity .14s ease;pointer-events:auto}
 .dsh-vd-panel:hover .dsh-vd-handle{opacity:1}
@@ -103,6 +107,7 @@ window.__ModuleLoader__.load({
       closeLabel: '收起虚拟桌面',
       minLabel: '最小化虚拟桌面',
       maxLabel: '最大化虚拟桌面',
+      restoreLabel: '还原虚拟桌面',
     }
 
     function candidates(name) {
@@ -217,6 +222,7 @@ window.__ModuleLoader__.load({
             panelWidth: 420, panelHeight: 262, minPanelWidth: 240, minPanelHeight: 150,
             maxPanelWidthRatio: 0.9, maxPanelHeightRatio: 0.9, panelRight: 20, panelBottom: 104,
             areaGate: 0.33, statusIntervalMs: 1000, dotOffset: 18, dotSize: 10,
+            dotRight: 96, dotTop: 56,
             frameIntervalMs: 167,
           }
           let state = 'floating'
@@ -265,18 +271,25 @@ window.__ModuleLoader__.load({
           toolbar.className = 'dsh-vd-toolbar'
           panel.append(toolbar)
 
-          function makeButton(label, symbol) {
+          // Vector icons instead of font glyphs: glyphs sit off-centre because
+          // of font metrics, which is exactly the "按钮不在背景正中" complaint.
+          const ICON_MAXIMIZE = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="2.4" width="9.2" height="9.2" rx="1.4"/></svg>'
+          const ICON_RESTORE = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4.4" width="7.6" height="7.6" rx="1.3"/><path d="M4.6 4.4V3.1a1.1 1.1 0 0 1 1.1-1.1h4.6a1.1 1.1 0 0 1 1.1 1.1v4.6a1.1 1.1 0 0 1-1.1 1.1h-1.3"/></svg>'
+          const ICON_CLOSE = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3.4 3.4l7.2 7.2M10.6 3.4l-7.2 7.2"/></svg>'
+
+          function makeButton(label, icon) {
             const button = document.createElement('button')
             button.type = 'button'
             button.className = 'dsh-vd-btn'
-            button.textContent = symbol
+            button.innerHTML = icon
             button.setAttribute('aria-label', label)
+            button.title = label
             button.addEventListener('pointerdown', (event) => event.stopPropagation())
             return button
           }
 
-          const closeButton = makeButton(TEXT.closeLabel, '×')
-          const maxButton = makeButton(TEXT.maxLabel, '□')
+          const closeButton = makeButton(TEXT.closeLabel, ICON_CLOSE)
+          const maxButton = makeButton(TEXT.maxLabel, ICON_MAXIMIZE)
           closeButton.addEventListener('click', (event) => {
             event.stopPropagation()
             transition('close')
@@ -356,51 +369,10 @@ window.__ModuleLoader__.load({
             return areaRatio
           }
 
-          // The dot is pinned to the LEFT of the "···" icon in the header's
-          // top-right icon row, vertically centred on that row. It is never
-          // placed inside or next to the sidebar panel button, and it never
-          // follows the sidebar. If the row is temporarily not in the DOM
-          // (re-render), the last known coordinates are kept instead of
-          // jumping somewhere else.
-          let dotAnchorRect = null
-          let dotAnchorAt = 0
-
-          function anchorCandidates() {
-            const morePattern = /^(\.{2,3}|···|⋯|…)$/
-            const moreLabel = /(更多|more|\.\.\.|···|⋯)/i
-            const more = []
-            const icons = []
-            for (const root of deepRoots()) {
-              for (const node of root.querySelectorAll('button,[role=button],[role=menuitem],a,div[tabindex]')) {
-                if (host.contains(node) || dot.contains(node) || maxlayer.contains(node)) continue
-                const rect = node.getBoundingClientRect()
-                if (rect.width < 10 || rect.width > 60 || rect.height < 10 || rect.height > 48) continue
-                if (rect.top < 30 || rect.top > 120) continue
-                const text = typeof node.textContent === 'string' ? node.textContent.trim() : ''
-                const label = [
-                  node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '', text,
-                ].join(' ')
-                if (morePattern.test(text) || moreLabel.test(label)) more.push({ node, rect })
-                else if (Math.abs(rect.width - rect.height) < 12) icons.push({ node, rect })
-              }
-            }
-            if (more.length > 0) {
-              // rightmost "···": that is the one sitting in the same row as the
-              // sidebar panel button, which is the row the user pointed at
-              more.sort((a, b) => b.rect.left - a.rect.left)
-              return more[0].rect
-            }
-            if (icons.length > 0) {
-              // same row, then leftmost: the dot lines up with the whole row
-              icons.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)
-              const rowTop = icons[0].rect.top
-              const row = icons.filter((item) => Math.abs(item.rect.top - rowTop) < 10)
-              row.sort((a, b) => a.rect.left - b.rect.left)
-              return row[0].rect
-            }
-            return null
-          }
-
+          // The dot sits at a FIXED offset from the window's top-right corner,
+          // aligned with the header icon row. It deliberately does not follow
+          // the "···" or the sidebar toggle: anchoring to those made the dot
+          // visibly jump whenever the sidebar opened or closed.
           // Only show the dot on the chat/conversation view, never on the
           // plugins / marketplace / settings pages.
           function isChatView() {
@@ -424,36 +396,48 @@ window.__ModuleLoader__.load({
             dot.style.height = size + 'px'
             if (!isChatView()) {
               dot.hidden = true
-              dotAnchorRect = null
               return
             }
-            const found = anchorCandidates()
-            if (found !== null) {
-              dotAnchorRect = { left: found.left, top: found.top, height: found.height }
-              dotAnchorAt = Date.now()
-            }
-            const anchor = dotAnchorRect
-            let left
-            let top
-            if (anchor !== null) {
-              left = anchor.left - size - 8
-              top = anchor.top + anchor.height / 2 - size / 2
-            } else {
-              left = window.innerWidth - 168
-              top = 64
-            }
-            dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
-            dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
-            dot.dataset.anchor = found === null ? (anchor === null ? 'fallback' : 'sticky') : 'header-icons'
+            // Fixed from the top-right corner: no probing, no re-anchoring, so
+            // toggling the sidebar can never make it slide to another spot.
+            const right = Math.max(12, uiConfig.dotRight)
+            const top = Math.max(8, uiConfig.dotTop)
+            dot.style.left = Math.round(window.innerWidth - right - size) + 'px'
+            dot.style.top = Math.round(top) + 'px'
+            dot.dataset.anchor = 'fixed'
             dot.hidden = false
           }
 
+          let floatGeometry = null
+
           function render() {
-            panel.hidden = state === 'minimized' || state === 'maximized'
-            maxlayer.hidden = state !== 'maximized' || maximizeMode !== 'layer'
-            if (!maxlayer.hidden && frameObjectUrl !== null) maximg.src = frameObjectUrl
+            const maximized = state === 'maximized'
+            panel.hidden = state === 'minimized'
+            panel.dataset.maximized = maximized ? 'true' : 'false'
+            maxlayer.hidden = true
+            maxButton.innerHTML = maximized ? ICON_RESTORE : ICON_MAXIMIZE
+            maxButton.title = maximized ? TEXT.restoreLabel : TEXT.maxLabel
+            maxButton.setAttribute('aria-label', maximized ? TEXT.restoreLabel : TEXT.maxLabel)
+
+            if (maximized) {
+              // Maximize fills the DSH window (the app's own frame stays
+              // visible, so the window can still be moved/closed), it is not an
+              // OS-level fullscreen takeover.
+              panel.style.left = '0px'
+              panel.style.top = '0px'
+              panel.style.width = window.innerWidth + 'px'
+              panel.style.height = window.innerHeight + 'px'
+            } else if (floatGeometry !== null) {
+              panel.style.left = floatGeometry.left + 'px'
+              panel.style.top = floatGeometry.top + 'px'
+              panel.style.width = floatGeometry.width + 'px'
+              panel.style.height = floatGeometry.height + 'px'
+            } else if (panel.dataset.moved !== 'true') {
+              placePanel()
+            }
             dot.dataset.minimized = state === 'minimized' ? 'true' : 'false'
             positionDot()
+            measure()
           }
 
           async function reportState() {
@@ -466,22 +450,21 @@ window.__ModuleLoader__.load({
           function applyState(next, trigger) {
             if (next === state && trigger !== 'panel') return
             const from = state
+            if (next === 'maximized' && from !== 'maximized') {
+              const rect = panel.getBoundingClientRect()
+              floatGeometry = {
+                left: Math.round(rect.left),
+                top: Math.round(rect.top),
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+              }
+            }
             state = next
             lastLocalChange = Date.now()
-            if ((from === 'maximized') !== (next === 'maximized')) {
-              post('dsh-virtual-desktop/maximize', { enabled: next === 'maximized' })
-                .then((result) => {
-                  maximizeMode = result?.mode ?? null
-                  if (next === 'maximized' && maximizeMode === null && from !== 'maximized') {
-                    toast(TEXT.fullscreenLayer)
-                    maximizeMode = 'layer'
-                  }
-                  render()
-                })
-                .catch(() => {})
-            }
-            if (next === 'maximized') maximizeMode = maximizeMode ?? 'layer'
             render()
+            // render() consumes the saved geometry to restore the floating
+            // position; only then is it safe to drop it.
+            if (from === 'maximized' && next !== 'maximized') floatGeometry = null
             reportState()
           }
 
@@ -631,25 +614,57 @@ window.__ModuleLoader__.load({
           // at the HTTP round-trip rate.
           const STREAM_PATH = '/dsh-virtual-desktop/stream'
           let streamAttachedAt = 0
+          let streamBroken = false
+          let pollTimer = null
 
           function attachStream() {
+            if (streamBroken) { startPollFallback(); return }
             const url = STREAM_PATH + '?t=' + Date.now()
             frame.hidden = false
             empty.hidden = true
             frame.src = url
-            maximg.src = url
             streamAttachedAt = Date.now()
           }
 
-          function showPlaceholder() {
+          // If the browser refuses the MJPEG stream (older shell build, a proxy
+          // that buffers it, a CSP we cannot see), fall back to single-frame
+          // polling so the panel still shows a picture instead of a placeholder.
+          function startPollFallback() {
+            if (pollTimer !== null) return
+            const tick = async () => {
+              if (stopped) return
+              try {
+                const response = await fetch(STREAM_PATH.replace('/stream', '/frame') + '?t=' + Date.now(), {
+                  credentials: 'same-origin', cache: 'no-store',
+                })
+                if (!response.ok) throw new Error('frame ' + response.status)
+                const blob = await response.blob()
+                if (blob.size === 0) throw new Error('empty frame')
+                const next = URL.createObjectURL(blob)
+                if (frameObjectUrl !== null) URL.revokeObjectURL(frameObjectUrl)
+                frameObjectUrl = next
+                frame.src = next
+                frame.hidden = false
+                empty.hidden = true
+              } catch {
+                // keep the last good frame; the status poll owns the message
+              }
+              pollTimer = later(tick, 120)
+            }
+            pollTimer = later(tick, 0)
+          }
+
+          function showPlaceholder(detail) {
             frame.hidden = true
             empty.hidden = false
-            empty.textContent = TEXT.noCapture
+            const extra = typeof detail === 'string' && detail.length > 0 ? '（' + detail + '）' : ''
+            empty.textContent = TEXT.noCapture + extra
           }
 
           on(frame, 'error', () => {
-            showPlaceholder()
-            later(() => { if (!stopped) attachStream() }, 1400)
+            streamBroken = true
+            showPlaceholder('stream-failed')
+            startPollFallback()
           })
 
           let lastCaptureSeq = -1
@@ -681,7 +696,8 @@ window.__ModuleLoader__.load({
               const capture = status.capture
               if (capture === undefined || capture === null || capture.available !== true) {
                 streamOn = false
-                showPlaceholder()
+                showPlaceholder(typeof capture?.error === 'string' ? capture.error : '')
+                if (streamBroken) startPollFallback()
               } else {
                 const seq = typeof capture.seq === 'number' ? capture.seq : 0
                 if (seq !== lastCaptureSeq) {
@@ -691,7 +707,7 @@ window.__ModuleLoader__.load({
                 const stale = Date.now() - lastCaptureAt > 6000
                 if (!streamOn || stale) {
                   streamOn = true
-                  attachStream()
+                  if (!streamBroken) attachStream()
                 }
               }
 

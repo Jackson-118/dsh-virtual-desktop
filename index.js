@@ -16,7 +16,9 @@
  * input from the panel and still follows S2 / S3.
  */
 import { spawn } from 'node:child_process'
+import { appendFileSync, existsSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -24,6 +26,34 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 const here = dirname(fileURLToPath(import.meta.url))
 const requireLocal = createRequire(import.meta.url)
 const buildVersion = requireLocal('./package.json').version
+
+/**
+ * Capture helper diagnostics. Without this, a helper that refuses to start only
+ * shows up as a placeholder in the panel with no reason attached, which is
+ * exactly the situation that made "no picture" impossible to explain.
+ */
+const LOG_PATH = join(tmpdir(), 'dsh-virtual-desktop.log')
+
+function logLine(message) {
+  try {
+    if (existsSync(LOG_PATH) && statSync(LOG_PATH).size > 200000) writeFileSync(LOG_PATH, '')
+    appendFileSync(LOG_PATH, new Date().toISOString() + ' ' + message + '\n')
+  } catch {}
+}
+
+/**
+ * Prefer the absolute PowerShell path: an Electron child process does not
+ * always inherit a PATH that contains System32\WindowsPowerShell\v1.0.
+ */
+function resolvePsExecutable(requested) {
+  if (typeof requested === 'string' && requested.length > 0 && requested !== 'powershell.exe') return requested
+  const root = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
+  const candidate = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  try {
+    if (existsSync(candidate)) return candidate
+  } catch {}
+  return requested ?? 'powershell.exe'
+}
 
 /* --------------------------------------------------------------- config */
 
@@ -99,7 +129,9 @@ export const Config = objectSchema({
   areaGate: field('number', 0.33, 0.05, 1),
   statusIntervalMs: field('number', 1000, 250, 10000),
   dotOffset: field('number', 18, 8, 48),
-  dotSize: field('number', 10, 6, 20),
+  dotSize: field('number', 12, 6, 24),
+  dotRight: field('number', 96, 24, 400),
+  dotTop: field('number', 56, 0, 400),
   maxBodyBytes: field('number', 65536, 1024, 1048576),
   inputQueueMax: field('number', 32, 1, 256),
   psExecutable: field('string', 'powershell.exe', 0, 0),
@@ -255,12 +287,15 @@ export function apply(ctx, rawConfig) {
     if (session.disposed || session.capture.child !== null) return
     session.capture.error = null
     try {
-      const child = spawn(cfg.psExecutable, psArgs('capture.ps1', [
+      const psExe = resolvePsExecutable(cfg.psExecutable)
+      const captureArgs = psArgs('capture.ps1', [
         '-IntervalMs', String(cfg.captureIntervalMs),
         '-Quality', String(cfg.captureQuality),
         '-Scale', String(cfg.captureScale),
         '-Mode', String(cfg.captureMode),
-      ]), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      ])
+      logLine('spawn capture: ' + psExe + ' ' + captureArgs.join(' '))
+      const child = spawn(psExe, captureArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
       session.capture.child = child
       session.capture.buffer = ''
       child.stdout.setEncoding('utf8')
@@ -282,6 +317,7 @@ export function apply(ctx, rawConfig) {
               session.capture.restarts = 0
               resolveFrameWaiters()
               publishStreamFrame()
+              if (session.capture.seq === 1) logLine('first frame bytes=' + session.capture.frame.length)
             } catch {
               session.capture.error = 'frame-decode-failed'
             }
@@ -297,26 +333,37 @@ export function apply(ctx, rawConfig) {
           } else if (line.startsWith('ERR:')) {
             session.capture.error = line.slice(4)
             session.capture.connected = false
+            logLine('helper ERR: ' + session.capture.error)
             failFrameWaiters(session.capture.error)
           }
         }
       })
-      child.stderr.resume()
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk) => {
+        const text = String(chunk).trim()
+        if (text.length > 0) logLine('helper stderr: ' + text.slice(0, 600))
+      })
       const markOffline = () => {
         if (session.capture.child !== child) return
         session.capture.child = null
         session.capture.connected = false
         session.capture.error = session.capture.error ?? 'agent-offline'
+        logLine('capture offline: ' + session.capture.error)
         failFrameWaiters('agent-offline')
         restartCaptureSoon()
       }
-      child.on('exit', markOffline)
+      child.on('exit', (code) => {
+        logLine('capture exit code=' + code)
+        markOffline()
+      })
       child.on('error', (error) => {
         session.capture.error = String(error?.message ?? error)
+        logLine('capture spawn error: ' + session.capture.error)
         markOffline()
       })
     } catch (error) {
       session.capture.error = String(error?.message ?? error)
+      logLine('capture start failed: ' + session.capture.error)
       restartCaptureSoon()
     }
   }
@@ -701,6 +748,8 @@ export function apply(ctx, rawConfig) {
           frameIntervalMs: cfg.captureIntervalMs,
           dotOffset: cfg.dotOffset,
           dotSize: cfg.dotSize,
+          dotRight: cfg.dotRight,
+          dotTop: cfg.dotTop,
         },
       },
       bind: '127.0.0.1',

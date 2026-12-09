@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 (visual + maximize + diagnostics round)
+
+- **Panel no longer looks like it sits behind the conversation.** The panel background came from `--dsw-alias-bg-layer-1`, which is translucent in the light theme, so chat text showed through the "screen" and read as "文字盖在窗口上面". The panel now paints an opaque `#14161b` frame with its own text colours, and the host wrapper carries `z-index: 2147483646`.
+- **Maximize now fills the DSH window**, not the OS screen: the app frame (and its own close button) stays visible, the panel goes `inset: 0`, the icon switches to a restore glyph, and close returns to the floating corner. The WinForms fullscreen takeover is no longer started by the client.
+- **Buttons are vector icons**, centred with flexbox — font glyphs (`×`, `□`) sat off-centre inside their hover background, which is what "不在黑色背景中心" was.
+- **Green dot is now truly fixed**: a constant offset from the top-right corner (`dotRight` / `dotTop`), no more probing of `···` or the panel button, so opening the sidebar cannot make it slide.
+- **Frame delivery has a fallback**: if the browser rejects the MJPEG stream, the client switches to single-frame polling automatically, and the placeholder now prints the host's real `capture.error` instead of a generic sentence.
+- **Capture is diagnosable**: the host resolves an absolute `powershell.exe` path (an Electron child does not always inherit a PATH containing it) and appends spawn args, helper `ERR:` lines, stderr and exit codes to `%TEMP%\dsh-virtual-desktop.log`.
+
 ## 0.1.0 (single-instance fix)
 
 - **Fixed: N panels and N green dots.** The shell mounts the client module once per chat pane, so `apply()` ran several times and every mount appended its own panel and dot (5 dots were visible). The client is now a singleton keyed on `window.__dshVirtualDesktopMount`: a new mount disposes the previous instance before drawing anything.

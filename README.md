@@ -12,13 +12,15 @@ Windows 桌面端 DSH 插件：把**真实本机桌面**以 JPEG 帧搬进一个
 | --- | --- | --- |
 | `floating` | 右下角无边框圆角小窗（默认 420×262），平时无按钮，hover 才出最大化 / 叉 | 整块可拖、四边四角可缩放；面积 ≤ 33% 时屏内鼠标不注入 |
 | `minimized` | 小窗完全隐藏，对话头部的绿点**点亮为绿色** | 点绿点立刻回到 `floating`（这是唯一的恢复入口） |
-| `maximized` | 另起一个占满物理屏幕的无边框置顶 WinForms 窗口显示桌面；不可用时退回 DSH 内 fixed 全屏图层 | 点叉关全屏窗回 `floating`；点绿点进 `minimized` |
+| `maximized` | 小窗铺满**DSH 窗口**（`inset:0`），DSH 自己的标题栏和窗口按钮仍在（不是接管整个屏幕）；按钮图标变为「还原」 | 点叉或点还原回 `floating`；点绿点进 `minimized` |
 
 **没有 `sidebar` 态。** 叉不再把面板塞进右侧栏：`floating` 点叉 = 最小化（绿点亮），点绿点 = 浮回来。这样就不会再出现「叉掉之后绿点变绿、点它却怎么都出不来」的情况——那个 bug 的根因就是面板停在一个绿点无法离开的状态（`sidebar`）。
 
-绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 找到对话头部 `···` 按钮，放在它**左方同一行**（`left: rect.left - size - 8`，垂直居中），带**粘性锚点**——头部重绘时若短暂找不到，沿用上次坐标，不会跳到侧栏或消失；只在对**话视图**显示，插件/市场/设置页完全不出现。
+**客户端是单例**：DSH 会**按对话面板逐个挂载**客户端模块，旧版本每挂一次就多一个浮窗 + 一个绿点（真机上出现过 5 个绿点、3 个浮窗）。现在用 `window.__dshVirtualDesktopMount` 作锁，新挂载先销毁旧实例，屏幕上永远只有一个。
 
-浮窗右上角**只有两个按钮**：最大化在左、叉在右，透明背景、符号加大；「最小化 −」按钮已去掉。最大化**随时可用**（不受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不弹窗。浮窗层级为最高层，不会再被输入框或任务栏盖住；四边四角手柄已加大，整块可拖。
+绿点**固定**在窗口右上角的固定偏移（`dotRight=96` / `dotTop=56`），与头部图标行对齐，**不再探测 `···` 或面板按钮**——之前那样做，一开侧栏绿点就会闪到另一个位置。只在对**话视图**显示，插件/市场/设置页完全不出现。
+
+浮窗右上角**只有两个按钮**：最大化在左、叉在右，**矢量图标**（不是字体符号，避免字形偏心）、透明背景、hover 才有浅色底。最大化**随时可用**（不受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不弹窗。面板底色为不透明 `#14161b`（原先用了半透明主题变量，浅色主题下聊天文字会透过"屏幕"，看着像面板被压在文字下面）。
 
 **本版三处明确偏差**（相对立项卡的原始措辞）：
 
@@ -71,7 +73,8 @@ allowBuilds:
 | `panelRight` / `panelBottom` | `20` / `104` | 小窗右下角留白（默认抬到输入框上方） |
 | `areaGate` | `0.33` | S3 面积门控，`areaRatio > areaGate` 才放开屏内鼠标 |
 | `statusIntervalMs` | `1000` | client 轮询 `/status` 的间隔（兜底同步） |
-| `dotOffset` / `dotSize` | `18` / `10` | 绿点相对头部图标的间距与直径 |
+| `dotOffset` / `dotSize` | `18` / `12` | 绿点直径 |
+| `dotRight` / `dotTop` | `96` / `56` | 绿点距窗口右上角的固定偏移（不随侧栏开关移动） |
 | `maxBodyBytes` / `inputQueueMax` | `65536` / `32` | 请求体上限与输入队列深度 |
 | `psExecutable` / `psExecutionPolicy` | `powershell.exe` / `Bypass` | 助手启动参数 |
 | `aiEnabled` | `false` | S4 默认关；只锁输入注入，不锁 `vd_desktop_open` / `vd_desktop_status` 的 UI 控制 |
@@ -153,6 +156,8 @@ dsh plugin --profile desktop remove @manbaout-08/dsh-virtual-desktop
 
 ## 边界与未验证项
 
+- **抓屏诊断**：助手启动参数、助手 `ERR:`、stderr、退出码都会追加到 `%TEMP%\dsh-virtual-desktop.log`（超过 200 KB 自动清空）。面板占位文字会带上宿主真实的 `capture.error`，不会再只显示一句笼统的「未检测到助手」。宿主优先使用绝对路径 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`，避免 Electron 子进程继承的 PATH 里没有 PowerShell。
+- **画面通道有回退**：优先 MJPEG 连续流；若浏览器拒绝该流，client 自动退回单帧 `/frame` 轮询，保证仍能出画面。
 - **安全边界**：仅绑回环；抓屏数据与输入注入都不出本机。屏幕注入前 host 校验 `areaRatio > areaGate`，否则 `403 gate-closed`；人一动手发 `/interrupt`，当前输入子进程被杀、队列作废、generation 递增，旧任务即使跑完也会被丢弃。
 - **UIPI / 反作弊**：`input.ps1` 会检查前台窗口令牌是否已提权，遇到管理员窗口返回 `elevated-target` 并拒绝注入；**不碰网游反作弊场景**，不要把本插件用于此类目标。多显示器时坐标按主屏 `PrimaryScreen.Bounds` 换算。助手按 64 位进程布局编组 `SendInput`。
 - **全屏退化**：独立 WinForms 窗口起不来（无 PowerShell / 无 WinForms / 超时）时，host 返回 `mode: null`，client 自动改用 DSH 内 fixed 全屏图层并 toast 说明；这条退化路径尚未真机确认。
