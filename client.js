@@ -177,6 +177,15 @@ window.__ModuleLoader__.load({
     return {
       apply(ctx) {
         ctx.effect(() => {
+          // The shell can mount this client module once per chat pane, which
+          // used to leave N panels and N green dots on screen. Enforce a single
+          // live instance: mounting again disposes the previous one first.
+          const SINGLETON = '__dshVirtualDesktopMount'
+          if (typeof window[SINGLETON] === 'function') {
+            try { window[SINGLETON]() } catch {}
+            window[SINGLETON] = null
+          }
+
           const timers = new Set()
           const listeners = []
           const later = (fn, ms) => {
@@ -205,8 +214,8 @@ window.__ModuleLoader__.load({
           ensureStyle()
 
           let uiConfig = {
-            panelWidth: 360, panelHeight: 220, minPanelWidth: 240, minPanelHeight: 150,
-            maxPanelWidthRatio: 0.9, maxPanelHeightRatio: 0.9, panelRight: 24, panelBottom: 24,
+            panelWidth: 420, panelHeight: 262, minPanelWidth: 240, minPanelHeight: 150,
+            maxPanelWidthRatio: 0.9, maxPanelHeightRatio: 0.9, panelRight: 20, panelBottom: 104,
             areaGate: 0.33, statusIntervalMs: 1000, dotOffset: 18, dotSize: 10,
             frameIntervalMs: 167,
           }
@@ -367,8 +376,6 @@ window.__ModuleLoader__.load({
                 const rect = node.getBoundingClientRect()
                 if (rect.width < 10 || rect.width > 60 || rect.height < 10 || rect.height > 48) continue
                 if (rect.top < 30 || rect.top > 120) continue
-                // header icon row only: the right-hand strip of the window
-                if (rect.left < window.innerWidth - 340 || rect.left > window.innerWidth - 6) continue
                 const text = typeof node.textContent === 'string' ? node.textContent.trim() : ''
                 const label = [
                   node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '', text,
@@ -378,7 +385,9 @@ window.__ModuleLoader__.load({
               }
             }
             if (more.length > 0) {
-              more.sort((a, b) => a.rect.left - b.rect.left)
+              // rightmost "···": that is the one sitting in the same row as the
+              // sidebar panel button, which is the row the user pointed at
+              more.sort((a, b) => b.rect.left - a.rect.left)
               return more[0].rect
             }
             if (icons.length > 0) {
@@ -711,7 +720,7 @@ window.__ModuleLoader__.load({
           showPlaceholder()
           later(pollStatus, 0)
 
-          return () => {
+          const cleanup = () => {
             stopped = true
             for (const id of timers) clearTimeout(id)
             timers.clear()
@@ -726,10 +735,10 @@ window.__ModuleLoader__.load({
             host.remove()
             document.querySelector('.dsh-vd-toast')?.remove()
             document.getElementById('dsh-virtual-desktop-style')?.remove()
-            for (const node of document.querySelectorAll('[data-dsh-vd-panel-wired="1"]')) {
-              delete node.dataset.dshVdPanelWired
-            }
+            if (window[SINGLETON] === cleanup) window[SINGLETON] = null
           }
+          window[SINGLETON] = cleanup
+          return cleanup
         }, 'dsh-virtual-desktop: virtual desktop panel')
       },
     }

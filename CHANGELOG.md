@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0 (single-instance fix)
+
+- **Fixed: N panels and N green dots.** The shell mounts the client module once per chat pane, so `apply()` ran several times and every mount appended its own panel and dot (5 dots were visible). The client is now a singleton keyed on `window.__dshVirtualDesktopMount`: a new mount disposes the previous instance before drawing anything.
+- Green dot anchors to the **rightmost** `···` in the header band, so it stays with the icon row that also holds the sidebar panel button, instead of being dropped by a window-width filter when the sidebar is open.
+- Default panel size/offset in the client now matches the host config (420×262, 104px above the composer).
+- Verified: the installed copy spawns `capture.ps1` with the exact host arguments and produces frames (first frame 1.3s, ~10-16 fps measured), so the earlier "本机抓屏不可用" placeholder was the pre-restart build that still had the `$pid` bug.
+
 ## 0.1.0 (interaction + smoothness fix round)
 
 - **Fixed: capture helper died on startup.** `$pid = ...` overwrote a read-only PowerShell automatic variable, so `capture.ps1` printed `ERR:` and exited immediately — the panel only ever showed the "capture unavailable" placeholder. Renamed to `$ownerPid`.
