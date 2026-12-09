@@ -2,9 +2,10 @@
  * Client half of dsh-virtual-desktop.
  *
  * Draws everything itself as fixed-position DOM (with a deep-shadow-root probe
- * for the right-hand sidebar panel button), so no unverified slot name is
+ * for the right-hand top-right icon row), so no unverified slot name is
  * required. The live screen is an <img> polling a loopback JPEG route; there
- * is no WebRTC data plane in this version, and no model tool is registered.
+ * is no WebRTC data plane in this version. The host registers two UI-control
+ * model tools (vd_desktop_open / vd_desktop_status).
  */
 window.__ModuleLoader__.load({
   id: '@manbaout-08/dsh-virtual-desktop',
@@ -14,7 +15,7 @@ window.__ModuleLoader__.load({
     const CSS = `
 .dsh-vd-style-host{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none}
 .dsh-vd-panel{
-  position:fixed;z-index:2147483000;box-sizing:border-box;overflow:hidden;
+  position:fixed;z-index:1000;box-sizing:border-box;overflow:hidden;
   border:0;border-radius:14px;
   background:var(--dsw-alias-bg-layer-1,#202127);
   box-shadow:0 3px 10px rgba(0,0,0,.18),0 18px 44px rgba(0,0,0,.28);
@@ -31,31 +32,32 @@ window.__ModuleLoader__.load({
   background:repeating-linear-gradient(45deg,rgba(128,128,128,.06) 0 9px,transparent 9px 18px);
 }
 .dsh-vd-strip{
-  position:absolute;left:0;right:0;top:0;height:16px;cursor:move;
+  position:absolute;left:0;right:0;top:0;height:18px;cursor:move;
   opacity:0;transition:opacity .14s ease;
-  background:linear-gradient(to bottom,rgba(0,0,0,.42),rgba(0,0,0,0));
+  background:transparent;
 }
 .dsh-vd-panel:hover .dsh-vd-strip,.dsh-vd-panel:focus-within .dsh-vd-strip{opacity:1}
 .dsh-vd-toolbar{
-  position:absolute;right:8px;top:8px;display:flex;gap:4px;
+  position:absolute;right:10px;top:9px;display:flex;gap:6px;
   opacity:0;pointer-events:none;transition:opacity .14s ease;
 }
 .dsh-vd-panel:hover .dsh-vd-toolbar,.dsh-vd-toolbar:focus-within{opacity:1;pointer-events:auto}
 .dsh-vd-btn{
-  width:24px;height:24px;margin:0;padding:0;box-sizing:border-box;
+  width:26px;height:26px;margin:0;padding:0;box-sizing:border-box;
   display:grid;place-items:center;border:0;border-radius:6px;
-  background:rgba(28,32,40,.78);color:#f5f7fa;
-  font-family:inherit;font-size:13px;line-height:1;cursor:default;
+  background:transparent;color:#fff;
+  font-family:inherit;font-size:19px;font-weight:600;line-height:1;cursor:default;
+  text-shadow:0 1px 3px rgba(0,0,0,.85),0 0 2px rgba(0,0,0,.9);
 }
-.dsh-vd-btn:hover{background:rgba(52,58,70,.92)}
+.dsh-vd-btn:hover{background:rgba(0,0,0,.22)}
 .dsh-vd-btn:focus-visible{outline:2px solid #4d6bfe;outline-offset:1px}
-.dsh-vd-handle{position:absolute;z-index:2;opacity:0;transition:opacity .14s ease}
+.dsh-vd-handle{position:absolute;z-index:3;opacity:0;transition:opacity .14s ease;pointer-events:auto}
 .dsh-vd-panel:hover .dsh-vd-handle{opacity:1}
-.dsh-vd-handle[data-dir=n],.dsh-vd-handle[data-dir=s]{left:8px;right:8px;height:6px;cursor:ns-resize}
+.dsh-vd-handle[data-dir=n],.dsh-vd-handle[data-dir=s]{left:10px;right:10px;height:10px;cursor:ns-resize}
 .dsh-vd-handle[data-dir=n]{top:0}.dsh-vd-handle[data-dir=s]{bottom:0}
-.dsh-vd-handle[data-dir=w],.dsh-vd-handle[data-dir=e]{top:8px;bottom:8px;width:6px;cursor:ew-resize}
+.dsh-vd-handle[data-dir=w],.dsh-vd-handle[data-dir=e]{top:10px;bottom:10px;width:10px;cursor:ew-resize}
 .dsh-vd-handle[data-dir=w]{left:0}.dsh-vd-handle[data-dir=e]{right:0}
-.dsh-vd-handle[data-dir=ne],.dsh-vd-handle[data-dir=nw],.dsh-vd-handle[data-dir=se],.dsh-vd-handle[data-dir=sw]{width:12px;height:12px}
+.dsh-vd-handle[data-dir=ne],.dsh-vd-handle[data-dir=nw],.dsh-vd-handle[data-dir=se],.dsh-vd-handle[data-dir=sw]{width:18px;height:18px}
 .dsh-vd-handle[data-dir=ne]{right:0;top:0;cursor:nesw-resize}
 .dsh-vd-handle[data-dir=nw]{left:0;top:0;cursor:nwse-resize}
 .dsh-vd-handle[data-dir=se]{right:0;bottom:0;cursor:nwse-resize}
@@ -264,21 +266,17 @@ window.__ModuleLoader__.load({
           }
 
           const closeButton = makeButton(TEXT.closeLabel, '×')
-          const minButton = makeButton(TEXT.minLabel, '−')
           const maxButton = makeButton(TEXT.maxLabel, '□')
           closeButton.addEventListener('click', (event) => {
             event.stopPropagation()
             transition('close')
           })
-          minButton.addEventListener('click', (event) => {
-            event.stopPropagation()
-            transition('min')
-          })
           maxButton.addEventListener('click', (event) => {
             event.stopPropagation()
             transition('max')
           })
-          toolbar.append(closeButton, minButton, maxButton)
+          // Two buttons only: maximize on the left, close on the right.
+          toolbar.append(maxButton, closeButton)
 
           for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
             const handle = document.createElement('div')
@@ -342,56 +340,84 @@ window.__ModuleLoader__.load({
             const rect = panel.getBoundingClientRect()
             const viewport = Math.max(1, window.innerWidth * window.innerHeight)
             areaRatio = Math.max(0, Math.min(1, (rect.width * rect.height) / viewport))
-            const next = areaRatio > uiConfig.areaGate
-            if (next !== gateOpen) {
-              gateOpen = next
-              if (gateOpen) toast(TEXT.areaReady)
-            }
+            // The 33% ratio gates mouse interaction INSIDE the panel only.
+            // Maximizing is always available, so this flag never blocks it.
+            gateOpen = areaRatio > uiConfig.areaGate
             return areaRatio
           }
 
+          // The dot must sit at the LEFT of the chat header's "..." more
+          // button, in the same row — whether or not the sidebar is open.
           function sidebarAnchor() {
-            const pattern = /panel|sidebar|side-bar|workspace|session|chat|侧栏|面板|会话|工作区|收起|展开/i
-            let best = null
+            const morePattern = /^\s*(\.{3}|···|…|更多|more)\s*$/i
+            const more = []
+            const icons = []
             for (const root of deepRoots()) {
-              for (const node of root.querySelectorAll('button,[role=button],a,div[tabindex],[data-panel-toggle],[data-sidebar-toggle]')) {
+              for (const node of root.querySelectorAll('button,[role=button],a,div[tabindex]')) {
                 if (host.contains(node) || dot.contains(node) || maxlayer.contains(node)) continue
                 const rect = node.getBoundingClientRect()
-                if (rect.width < 14 || rect.width > 96 || rect.height < 14 || rect.height > 96) continue
-                if (rect.left < window.innerWidth - 150 || rect.top > window.innerHeight * 0.55) continue
-                const label = [
-                  node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '',
-                  node.getAttribute('data-testid') ?? '', node.getAttribute('id') ?? '',
-                  typeof node.textContent === 'string' ? node.textContent.slice(0, 40) : '',
-                ].join(' ')
-                const matched = pattern.test(label)
-                const topRight = rect.top < 180 && rect.left > window.innerWidth - 120
-                if (!matched && !topRight) continue
-                const score = (matched ? 1000 : 0) + Math.round(window.innerWidth - rect.left) - Math.round(rect.top * 0.1)
-                if (best === null || score > best.score) best = { node, rect, score }
+                if (rect.width < 10 || rect.width > 80 || rect.height < 10 || rect.height > 60) continue
+                if (rect.top < 34 || rect.top > 110) continue
+                const label = [node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '',
+                  typeof node.textContent === 'string' ? node.textContent : ''].join(' ')
+                if (morePattern.test(label)) more.push({ node, rect })
+                else if (rect.left > window.innerWidth - 220 && rect.left < window.innerWidth - 30) icons.push({ node, rect })
               }
             }
-            return best
+            if (more.length > 0) {
+              more.sort((a, b) => a.rect.left - b.rect.left)
+              return more[0]
+            }
+            if (icons.length > 0) {
+              icons.sort((a, b) => a.rect.left - b.rect.left)
+              return icons[0]
+            }
+            return null
+          }
+
+          // Only show the dot on the chat/conversation view, never on the
+          // plugins / marketplace / settings pages.
+          function isChatView() {
+            const pattern = /发消息|描述你想要构建|ask anything|message/i
+            for (const root of deepRoots()) {
+              for (const node of root.querySelectorAll('textarea,input,[contenteditable=true]')) {
+                const hint = [
+                  node.getAttribute('placeholder') ?? '', node.getAttribute('aria-label') ?? '',
+                ].join(' ')
+                if (!pattern.test(hint)) continue
+                const rect = node.getBoundingClientRect()
+                if (rect.width > 120 && rect.height > 20 && rect.top >= 0 && rect.top < window.innerHeight) return true
+              }
+            }
+            return false
           }
 
           function positionDot() {
             const size = uiConfig.dotSize
             dot.style.width = size + 'px'
             dot.style.height = size + 'px'
+            // Chat view only; elsewhere the dot is completely absent.
+            if (!isChatView()) {
+              dot.hidden = true
+              return
+            }
+            dot.hidden = false
             const anchor = sidebarAnchor()
             let left
             let top
             if (anchor !== null) {
-              left = anchor.rect.left - uiConfig.dotOffset - size
+              // left of the whole icon row, vertically centered on it
+              left = anchor.rect.left - size - 10
               top = anchor.rect.top + anchor.rect.height / 2 - size / 2
             } else {
+              // fallback: top-right of the chat content area, never over the
+              // window's OS buttons and never to the right of a panel button
               const rect = panel.getBoundingClientRect()
-              left = Math.max(8, rect.right - size)
-              top = Math.max(8, rect.top - uiConfig.dotOffset - size)
+              left = window.innerWidth - 150
+              top = Math.max(50, Math.min(110, rect.top))
             }
             dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
             dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
-            dot.hidden = false
             dot.dataset.anchor = anchor === null ? 'fallback' : 'panel-button'
           }
 
@@ -439,8 +465,8 @@ window.__ModuleLoader__.load({
               if (trigger === 'close') return applyState('sidebar', trigger)
               if (trigger === 'min') { prevState = 'floating'; return applyState('minimized', trigger) }
               if (trigger === 'max') {
-                measure()
-                if (!gateOpen) { toast(TEXT.areaLow); return }
+                // Maximize whenever the user wants — the 33% gate only
+                // controls clicking through into the captured screen.
                 return applyState('maximized', trigger)
               }
               if (trigger === 'dot') { prevState = 'floating'; return applyState('minimized', trigger) }

@@ -15,11 +15,15 @@ Windows 桌面端 DSH 插件：把**真实本机桌面**以 JPEG 帧搬进一个
 | `minimized` | 小窗完全隐藏，绿点亮绿 | 点绿点回到进入前的可见态 |
 | `maximized` | 另起一个占满物理屏幕的无边框置顶 WinForms 窗口显示桌面；不可用时退回 DSH 内 fixed 全屏图层 | 点叉关全屏窗回 `floating`；点最小化进 `minimized` |
 
-绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 探测右侧栏面板按钮，放在它**左方**（`left: rect.left - dotOffset - dotSize`，垂直居中）；探测不到就在小窗上方固定位置兜底显示，**不会出现不可见的控件**。
+绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 找到对话头部 `···` 按钮，放在它**左方同一行**（`left: rect.left - size - 10`，垂直居中）；只在对**话视图**显示，插件/市场/设置页完全不出现。探测不到时用右上角兜底位置，**不会出现不可见的控件**。
+
+浮窗右上角**只有两个按钮**：最大化在左、叉在右，透明背景、符号加大；原来的「最小化 −」按钮已去掉。最大化**随时可用**（不再受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不再弹窗催促最大化。小窗层级已下调，不再压住 DSH 的无关 UI；四边四角的拉伸手柄已加大并可拖动。
 
 **本版两处明确偏差**（相对立项卡的原始措辞）：
 
 1. **无 WebRTC**。宿主是 node service 进程，没有 `desktopCapturer` / wrtc；数据面改为 `PowerShell → JPEG → GET /frame → <img>` 轮询（默认约 6 fps，可调）。`wire-contract.md` 的 `/signal` 路由本版**不实现**。抓屏失败时显示「本机抓屏不可用」占位，**绝不伪造桌面画面**。
+
+   **抓屏画的是 DSH 背后的真实桌面**：`CopyFromScreen` 会把盖在屏幕最前面的 DSH 自己拍进去，形成「DSH 套 DSH」的递归画面。要排除 DSH 窗口，官方 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实测**跨进程被拒**（`ERROR_ACCESS_DENIED`，API 要求窗口属于当前进程），不可用。因此本版改用 `PrintWindow` 合成：壁纸打底 + 逐个抓取非 DSH 的顶层窗口，按 Z 序合成一帧。两条已知限制：① GPU 合成的画面（部分游戏/硬解视频）在 `PrintWindow` 下可能空白；② DSH 窗口仍盖在物理屏幕最前，小屏里点鼠标时注入的坐标命中的是 DSH 本身，**不能穿透操作后面的窗口**——本版解决的是「看见真桌面」，不是「隔空操控后面的程序」。
 2. **只有两个 UI 控制工具，没有注入工具**。注册 `vd_desktop_open` 与 `vd_desktop_status`：用户说「用虚拟桌面」或模型自主判定需要看桌面时，模型调 `vd_desktop_open` → host 递增 `openRequest` → client 轮询 `/status` 看到变化即浮出小屏；`vd_desktop_status` 供决策前探状态。两者**只改 UI、不动鼠标键盘**，因此不受 S4 的 `aiEnabled` 门控，但仍要求桌面端。鼠标键盘注入类工具（`vd_mouse_*` / `vd_scroll` / `vd_type_text` / `vd_key_press` / `vd_interrupt`）**本版不注册**，留后续版本；`status` 冷启动如实报告 `aiEnabled: false`。手动输入仍走 HTTP `/input`，受 S3 门控。
 
 ## 安装

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0 (UI + composite-capture revision)
+
+- Capture now composites the desktop BEHIND the DSH window via `PrintWindow` (wallpaper + all non-DSH top-level windows), instead of `CopyFromScreen` which produced a recursive "DSH inside DSH" image. `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` was rejected for cross-process use (`ERROR_ACCESS_DENIED`), so it is not used.
+- Known capture limit: GPU-composited surfaces (some games/hardware video) may appear blank under `PrintWindow`.
+- Known interaction limit: the DSH window still covers the physical screen, so clicks injected at physical coordinates land on DSH while it is foreground; the composite view is for seeing the desktop, not click-through operation of background windows.
+- UI: removed the minimize button; toolbar is maximize (left) + close (right), transparent background, larger glyphs.
+- UI: maximize is always available; the 33% ratio now gates only mouse interaction inside the panel (no blocking toast).
+- UI: the green dot is anchored to the LEFT of the chat header "..." button, aligned with that row, and is shown only on the chat view.
+- UI: panel z-index lowered so it stops covering unrelated DSH UI; resize handles enlarged and made reliably draggable.
+
 ## 0.1.0
 
 - First release. Bundled host + web client under `@manbaout-08/dsh-virtual-desktop`.
