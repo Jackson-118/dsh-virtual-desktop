@@ -81,20 +81,21 @@ function objectSchema(fields) {
 }
 
 export const Config = objectSchema({
-  captureIntervalMs: field('number', 167, 33, 2000),
-  captureQuality: field('number', 72, 20, 100),
-  captureScale: field('number', 0.85, 0.25, 1),
+  captureIntervalMs: field('number', 60, 16, 2000),
+  captureQuality: field('number', 62, 20, 100),
+  captureScale: field('number', 0.5, 0.25, 1),
+  captureMode: field('string', 'hybrid', 0, 0),
   captureTimeoutMs: field('number', 5000, 500, 30000),
   captureIdleMs: field('number', 30000, 5000, 600000),
   inputCommandTimeoutMs: field('number', 5000, 500, 30000),
-  panelWidth: field('number', 360, 200, 2400),
-  panelHeight: field('number', 220, 140, 1600),
+  panelWidth: field('number', 420, 200, 2400),
+  panelHeight: field('number', 262, 140, 1600),
   minPanelWidth: field('number', 240, 160, 1200),
   minPanelHeight: field('number', 150, 100, 900),
   maxPanelWidthRatio: field('number', 0.9, 0.3, 1),
   maxPanelHeightRatio: field('number', 0.9, 0.3, 1),
-  panelRight: field('number', 24, 0, 400),
-  panelBottom: field('number', 24, 0, 400),
+  panelRight: field('number', 20, 0, 400),
+  panelBottom: field('number', 104, 0, 400),
   areaGate: field('number', 0.33, 0.05, 1),
   statusIntervalMs: field('number', 1000, 250, 10000),
   dotOffset: field('number', 18, 8, 48),
@@ -224,6 +225,7 @@ export function apply(ctx, rawConfig) {
     capture: {
       child: null, frame: null, seq: 0, at: 0, connected: false, error: null,
       lastHit: 0, screen: { w: 0, h: 0, dpiScale: 1 }, waiters: [], buffer: '',
+      restarts: 0, restartTimer: null, streams: new Set(),
     },
     fullscreen: { child: null, mode: null, error: null, ready: [], buffer: '' },
     inputChain: Promise.resolve(),
@@ -257,6 +259,7 @@ export function apply(ctx, rawConfig) {
         '-IntervalMs', String(cfg.captureIntervalMs),
         '-Quality', String(cfg.captureQuality),
         '-Scale', String(cfg.captureScale),
+        '-Mode', String(cfg.captureMode),
       ]), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
       session.capture.child = child
       session.capture.buffer = ''
@@ -276,7 +279,9 @@ export function apply(ctx, rawConfig) {
               session.capture.at = Date.now()
               session.capture.connected = true
               session.capture.error = null
+              session.capture.restarts = 0
               resolveFrameWaiters()
+              publishStreamFrame()
             } catch {
               session.capture.error = 'frame-decode-failed'
             }
@@ -303,6 +308,7 @@ export function apply(ctx, rawConfig) {
         session.capture.connected = false
         session.capture.error = session.capture.error ?? 'agent-offline'
         failFrameWaiters('agent-offline')
+        restartCaptureSoon()
       }
       child.on('exit', markOffline)
       child.on('error', (error) => {
@@ -311,10 +317,35 @@ export function apply(ctx, rawConfig) {
       })
     } catch (error) {
       session.capture.error = String(error?.message ?? error)
+      restartCaptureSoon()
     }
   }
 
+  // A capture helper can die for transient reasons (screen lock, DPI change,
+  // Electron restart). Retry with a capped backoff instead of leaving the panel
+  // stuck on the "unavailable" placeholder forever.
+  function restartCaptureSoon() {
+    if (session.disposed) return
+    if (session.capture.restartTimer !== null) return
+    const delay = Math.min(8000, 500 * 2 ** Math.min(4, session.capture.restarts))
+    session.capture.restarts += 1
+    session.capture.restartTimer = setTimeout(() => {
+      session.capture.restartTimer = null
+      if (session.disposed) return
+      startCapture()
+    }, delay)
+    if (typeof session.capture.restartTimer.unref === 'function') session.capture.restartTimer.unref()
+  }
+
   function stopCapture() {
+    if (session.capture.restartTimer !== null) {
+      clearTimeout(session.capture.restartTimer)
+      session.capture.restartTimer = null
+    }
+    for (const res of session.capture.streams) {
+      try { res.end() } catch {}
+    }
+    session.capture.streams.clear()
     const child = session.capture.child
     session.capture.child = null
     session.capture.connected = false
@@ -691,8 +722,56 @@ export function apply(ctx, rawConfig) {
     }
   })
 
-  route('POST', '/dsh-virtual-desktop/state', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
+  // Continuous MJPEG stream. An <img src> pointing here renders natively in
+  // Chromium at whatever rate frames arrive, which removes the per-frame HTTP
+  // round trip that made the first version feel choppy.
+  const STREAM_BOUNDARY = 'dshvd'
+
+  function publishStreamFrame() {
+    const frame = session.capture.frame
+    if (frame === null) return
+    const head = Buffer.from(
+      '--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n',
+      'ascii',
+    )
+    for (const res of session.capture.streams) {
+      try {
+        res.write(head)
+        res.write(frame)
+        res.write('\r\n')
+      } catch {
+        session.capture.streams.delete(res)
+      }
+    }
+  }
+
+  route('GET', '/dsh-virtual-desktop/stream', async (req, res) => {
+    session.capture.lastHit = Date.now()
+    res.writeHead(200, {
+      'content-type': 'multipart/x-mixed-replace; boundary=' + STREAM_BOUNDARY,
+      'cache-control': 'no-store, no-cache, must-revalidate',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    session.capture.streams.add(res)
+    const drop = () => session.capture.streams.delete(res)
+    req.on('close', drop)
+    req.on('error', drop)
+    res.on('error', drop)
+    res.on('close', drop)
+    if (session.capture.frame !== null) {
+      try {
+        const frame = session.capture.frame
+        res.write('--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n')
+        res.write(frame)
+        res.write('\r\n')
+      } catch {
+        drop()
+      }
+    }
+  })
+
+  route('POST', '/dsh-virtual-desktop/state', async (req, res) => {    const body = await readBody(req, cfg.maxBodyBytes)
     const allowed = ['floating', 'sidebar', 'minimized', 'maximized']
     if (!allowed.includes(body.state)) {
       json(res, 400, { ok: false, error: 'bad-request' })

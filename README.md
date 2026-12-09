@@ -6,25 +6,27 @@ Windows 桌面端 DSH 插件：把**真实本机桌面**以 JPEG 帧搬进一个
 
 ## 是什么
 
-宿主（DSH node service）起本机 PowerShell 助手抓屏，经**仅回环**的 `ctx.webServer` 路由把 JPEG 帧交给渲染进程；渲染进程自绘一个小窗和侧栏绿点。四态按 `floating → sidebar → minimized → maximized` 迁移：
+宿主（DSH node service）起本机 PowerShell 助手抓屏，经**仅回环**的 `ctx.webServer` 路由把 JPEG 帧以 `multipart/x-mixed-replace`（MJPEG）推给渲染进程，`<img src>` 直接连续解码；渲染进程自绘一个小窗和对话头部绿点。**只有三个状态**：
 
 | 态 | 表现 | 操作 |
 | --- | --- | --- |
-| `floating` | 右下角无边框圆角小窗（默认 360×220），平时无按钮，hover 才出叉 / 最小化 / 最大化 | 整块可拖、四边四角可缩放；面积 ≤ 33% 时屏内鼠标不注入 |
-| `sidebar` | 小窗收起，只留侧栏面板按钮左侧的绿点（灰） | 点面板按钮展开；点绿点进最小化 |
-| `minimized` | 小窗完全隐藏，绿点亮绿 | 点绿点回到进入前的可见态 |
-| `maximized` | 另起一个占满物理屏幕的无边框置顶 WinForms 窗口显示桌面；不可用时退回 DSH 内 fixed 全屏图层 | 点叉关全屏窗回 `floating`；点最小化进 `minimized` |
+| `floating` | 右下角无边框圆角小窗（默认 420×262），平时无按钮，hover 才出最大化 / 叉 | 整块可拖、四边四角可缩放；面积 ≤ 33% 时屏内鼠标不注入 |
+| `minimized` | 小窗完全隐藏，对话头部的绿点**点亮为绿色** | 点绿点立刻回到 `floating`（这是唯一的恢复入口） |
+| `maximized` | 另起一个占满物理屏幕的无边框置顶 WinForms 窗口显示桌面；不可用时退回 DSH 内 fixed 全屏图层 | 点叉关全屏窗回 `floating`；点绿点进 `minimized` |
 
-绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 找到对话头部 `···` 按钮，放在它**左方同一行**（`left: rect.left - size - 10`，垂直居中）；只在对**话视图**显示，插件/市场/设置页完全不出现。探测不到时用右上角兜底位置，**不会出现不可见的控件**。
+**没有 `sidebar` 态。** 叉不再把面板塞进右侧栏：`floating` 点叉 = 最小化（绿点亮），点绿点 = 浮回来。这样就不会再出现「叉掉之后绿点变绿、点它却怎么都出不来」的情况——那个 bug 的根因就是面板停在一个绿点无法离开的状态（`sidebar`）。
 
-浮窗右上角**只有两个按钮**：最大化在左、叉在右，透明背景、符号加大；原来的「最小化 −」按钮已去掉。最大化**随时可用**（不再受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不再弹窗催促最大化。小窗层级已下调，不再压住 DSH 的无关 UI；四边四角的拉伸手柄已加大并可拖动。
+绿点不赌任何未验证的 slot 名：client 遍历深 shadow root 找到对话头部 `···` 按钮，放在它**左方同一行**（`left: rect.left - size - 8`，垂直居中），带**粘性锚点**——头部重绘时若短暂找不到，沿用上次坐标，不会跳到侧栏或消失；只在对**话视图**显示，插件/市场/设置页完全不出现。
 
-**本版两处明确偏差**（相对立项卡的原始措辞）：
+浮窗右上角**只有两个按钮**：最大化在左、叉在右，透明背景、符号加大；「最小化 −」按钮已去掉。最大化**随时可用**（不受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不弹窗。浮窗层级为最高层，不会再被输入框或任务栏盖住；四边四角手柄已加大，整块可拖。
 
-1. **无 WebRTC**。宿主是 node service 进程，没有 `desktopCapturer` / wrtc；数据面改为 `PowerShell → JPEG → GET /frame → <img>` 轮询（默认约 6 fps，可调）。`wire-contract.md` 的 `/signal` 路由本版**不实现**。抓屏失败时显示「本机抓屏不可用」占位，**绝不伪造桌面画面**。
+**本版三处明确偏差**（相对立项卡的原始措辞）：
 
-   **抓屏画的是 DSH 背后的真实桌面**：`CopyFromScreen` 会把盖在屏幕最前面的 DSH 自己拍进去，形成「DSH 套 DSH」的递归画面。要排除 DSH 窗口，官方 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实测**跨进程被拒**（`ERROR_ACCESS_DENIED`，API 要求窗口属于当前进程），不可用。因此本版改用 `PrintWindow` 合成：壁纸打底 + 逐个抓取非 DSH 的顶层窗口，按 Z 序合成一帧。两条已知限制：① GPU 合成的画面（部分游戏/硬解视频）在 `PrintWindow` 下可能空白；② DSH 窗口仍盖在物理屏幕最前，小屏里点鼠标时注入的坐标命中的是 DSH 本身，**不能穿透操作后面的窗口**——本版解决的是「看见真桌面」，不是「隔空操控后面的程序」。
-2. **只有两个 UI 控制工具，没有注入工具**。注册 `vd_desktop_open` 与 `vd_desktop_status`：用户说「用虚拟桌面」或模型自主判定需要看桌面时，模型调 `vd_desktop_open` → host 递增 `openRequest` → client 轮询 `/status` 看到变化即浮出小屏；`vd_desktop_status` 供决策前探状态。两者**只改 UI、不动鼠标键盘**，因此不受 S4 的 `aiEnabled` 门控，但仍要求桌面端。鼠标键盘注入类工具（`vd_mouse_*` / `vd_scroll` / `vd_type_text` / `vd_key_press` / `vd_interrupt`）**本版不注册**，留后续版本；`status` 冷启动如实报告 `aiEnabled: false`。手动输入仍走 HTTP `/input`，受 S3 门控。
+1. **无 WebRTC**。宿主是 node service 进程，没有 `desktopCapturer` / wrtc；数据面为 `PowerShell → JPEG → GET /stream（MJPEG）`，实测约 16 fps（`captureIntervalMs=60`）。`wire-contract.md` 的 `/signal` 路由本版**不实现**。抓屏失败时显示「本机抓屏不可用」占位，**绝不伪造桌面画面**。
+
+   **抓屏画的是 DSH 背后的真实桌面（混合模式）**：先 `CopyFromScreen` 整屏抓（任务栏、所有活动窗口都是真实像素），再把每个 DSH 窗口矩形用**桌面层**（Progman 抓到的壁纸 + 桌面图标）覆盖——所以既不会出现「DSH 套 DSH」，任务栏和图标又是真的。替代方案 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实测**跨进程被拒**（`ERROR_ACCESS_DENIED`，API 要求窗口属于当前进程），不可用。两条已知限制：① **被 DSH 窗口盖住的程序看不见**（那块显示的是桌面层，不是后面的窗口）；② DSH 仍盖在物理屏幕最前，小屏里点鼠标时注入的坐标命中的是 DSH 本身，**不能穿透操作后面的窗口**。
+2. **只有两个 UI 控制工具，没有注入工具**。注册 `vd_desktop_open` 与 `vd_desktop_status`：用户说「用虚拟桌面」或模型自主判定需要看桌面时，模型调 `vd_desktop_open` → host 递增 `openRequest` → client 轮询 `/status` 看到变化即浮出小屏；`vd_desktop_status` 供决策前探状态。两者**只改 UI、不动鼠标键盘**，因此不受 S4 的 `aiEnabled` 门控，但仍要求桌面端。鼠标键盘注入类工具**本版不注册**，留后续版本；`status` 冷启动如实报告 `aiEnabled: false`。手动输入仍走 HTTP `/input`，受 S3 门控。
+3. **这是一个镜像，不是一个隔离桌面**。小窗显示的就是你本机这块屏幕；AI 在里面打开程序，打开的就是你真实桌面上的程序。Windows 不向插件提供「新建一个隔离桌面并在里面跑独立进程」的能力（那需要独立会话 / RDP / 沙箱），所以「每个对话一个互不影响的虚拟桌面」本版做不到，如实在此标注。
 
 ## 安装
 
@@ -56,19 +58,20 @@ allowBuilds:
 
 | 字段 | 默认 | 作用 |
 | --- | --- | --- |
-| `captureIntervalMs` | `167` | 抓屏间隔下限 / 客户端轮询间隔（约 6 fps） |
-| `captureQuality` | `72` | JPEG 质量 20–100 |
-| `captureScale` | `0.85` | 抓屏缩放 0.25–1 |
+| `captureIntervalMs` | `60` | 抓屏帧间隔（实测综合约 16 fps） |
+| `captureQuality` | `62` | JPEG 质量 20–100 |
+| `captureScale` | `0.5` | 抓屏缩放 0.25–1 |
+| `captureMode` | `hybrid` | `hybrid` 整屏真抓 + DSH 区域贴桌面层；`screen` 纯整屏（会出现 DSH 套 DSH） |
 | `captureTimeoutMs` | `5000` | 等首帧的最长时间 |
-| `captureIdleMs` | `30000` | 无请求多久后停抓屏助手 |
+| `captureIdleMs` | `30000` | 无请求多久后停抓屏助手（助手退出后按 0.5s→8s 退避自动重启） |
 | `inputCommandTimeoutMs` | `5000` | PowerShell 助手执行 / 退出等待上限 |
-| `panelWidth` / `panelHeight` | `360` / `220` | 小窗初始尺寸 |
+| `panelWidth` / `panelHeight` | `420` / `262` | 小窗初始尺寸 |
 | `minPanelWidth` / `minPanelHeight` | `240` / `150` | 缩放下限 |
 | `maxPanelWidthRatio` / `maxPanelHeightRatio` | `0.9` / `0.9` | 缩放上限（视口比例） |
-| `panelRight` / `panelBottom` | `24` / `24` | 小窗右下角留白 |
-| `areaGate` | `0.33` | S3 面积门控，`areaRatio > areaGate` 才放开屏内鼠标与最大化 |
+| `panelRight` / `panelBottom` | `20` / `104` | 小窗右下角留白（默认抬到输入框上方） |
+| `areaGate` | `0.33` | S3 面积门控，`areaRatio > areaGate` 才放开屏内鼠标 |
 | `statusIntervalMs` | `1000` | client 轮询 `/status` 的间隔（兜底同步） |
-| `dotOffset` / `dotSize` | `18` / `10` | 绿点相对面板按钮的间距与直径 |
+| `dotOffset` / `dotSize` | `18` / `10` | 绿点相对头部图标的间距与直径 |
 | `maxBodyBytes` / `inputQueueMax` | `65536` / `32` | 请求体上限与输入队列深度 |
 | `psExecutable` / `psExecutionPolicy` | `powershell.exe` / `Bypass` | 助手启动参数 |
 | `aiEnabled` | `false` | S4 默认关；只锁输入注入，不锁 `vd_desktop_open` / `vd_desktop_status` 的 UI 控制 |
@@ -79,8 +82,9 @@ allowBuilds:
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `GET` | `status` | 四态、门控、抓屏状态、构建版本、UI 配置同步 |
-| `GET` | `frame` | `image/jpeg` + `Cache-Control: no-store`；无帧时 `503 agent-offline` |
+| `GET` | `status` | 三态、门控、抓屏 `{seq, available}`、构建版本、UI 配置同步 |
+| `GET` | `stream` | `multipart/x-mixed-replace` MJPEG 连续流（`<img src>` 直连，约 16 fps） |
+| `GET` | `frame` | 单帧 `image/jpeg` + `Cache-Control: no-store`；无帧时 `503 agent-offline` |
 | `POST` | `state` | client 上报 `{state, areaRatio}`，host 回 `gateOpen` |
 | `POST` | `ai/toggle` | 显式开关 AI 输入注入；本版没有注入类工具，保留给后续版本与人工调用 |
 | `POST` | `interrupt` | 人一动手立即停注入、清队列、`controller = human` |
@@ -152,11 +156,12 @@ dsh plugin --profile desktop remove @manbaout-08/dsh-virtual-desktop
 - **安全边界**：仅绑回环；抓屏数据与输入注入都不出本机。屏幕注入前 host 校验 `areaRatio > areaGate`，否则 `403 gate-closed`；人一动手发 `/interrupt`，当前输入子进程被杀、队列作废、generation 递增，旧任务即使跑完也会被丢弃。
 - **UIPI / 反作弊**：`input.ps1` 会检查前台窗口令牌是否已提权，遇到管理员窗口返回 `elevated-target` 并拒绝注入；**不碰网游反作弊场景**，不要把本插件用于此类目标。多显示器时坐标按主屏 `PrimaryScreen.Bounds` 换算。助手按 64 位进程布局编组 `SendInput`。
 - **全屏退化**：独立 WinForms 窗口起不来（无 PowerShell / 无 WinForms / 超时）时，host 返回 `mode: null`，client 自动改用 DSH 内 fixed 全屏图层并 toast 说明；这条退化路径尚未真机确认。
-- **侧栏探测**：按 aria-label / title / 位置启发式找面板按钮，不依赖未验证的 slot 名；不同 DSH 构建的图标标签可能变化，真机需确认一遍，失败时一定会显示兜底绿点。
+- **绿点探测**：按文本 / aria-label / 头部图标行位置启发式找 `···`，不依赖未验证的 slot 名；带粘性锚点，头部重绘时沿用上次坐标，不会跳到侧栏。不同 DSH 构建的图标排布可能变化，真机需确认一遍，失败时仍有可见兜底位置。
 - **配置 schema**：当前使用内置的等价 Standard-Schema descriptor（零依赖）；与宿主 Schemastery 实现的并保存放方式留 G4 真机确认。
 - **engines 双写**：样例中无 `engines.dsh` 与 `compatibility.dsh` 并存的实证，真机 loader 是否重复校验留 G4；若冲突，以 `dsh.compatibility.dsh` 为准。
-- **已做的隔离真跑（非 GUI）**：在临时 `DSH_HOME` 的干净 profile 副本里 pnpm 离线安装成功，`--dump-config` 出现本包 layer 且无本包相关告警；再用本机 DSH exe 的 Node 运行时加载真实 `@deepseek-ai/dsh-tools@0.2.2-rc.5` 的 `defineTool`，对 `apply(fake ctx)` 跑 38 项检查全过——2 个工具注册、7 条路由、`/status` `/state` `/ai/toggle` `/input` 的回执与门控、`openRequest` 递增、`exec.signal` 中断、9 个 disposer 串行清理。这一步抓出并修复了「工具 schema 用了标准 JSON-Schema 的 `required: []` / `required:false`，被 dsh-tools author DSL 拒绝、导致整个 effect 挂载失败」的阻断 bug。三个 `.ps1` 通过 PowerShell Parser 语法解析（0 error），但**只做了语法解析，未真跑注入**。
-- **未验证（真 GUI）**：没有 DSH 桌面 GUI 进程参与；模型在真实会话里实际调用 `vd_desktop_open` / `vd_desktop_status`、`openRequest` 浮屏时序、`/frame` 返回真实 JPEG、`/maximize` 起独立 WinForms 窗口、`input.ps1` 实跑与 UIPI `elevated-target` 拒绝路径、client 侧绿点探测与真机截图均**未验证**。上述 38 项是 stub 上下文回执，不等于「已装上」或「已验证注入」。
+- **已做的隔离真跑（非 GUI）**：在临时 `DSH_HOME` 的干净 profile 副本里 pnpm 离线安装成功，`--dump-config` 出现本包 layer 且无本包相关告警；再用本机 DSH exe 的 Node 运行时加载真实 `@deepseek-ai/dsh-tools@0.2.2-rc.5` 的 `defineTool`，对 `apply(fake ctx)` 跑 38 项检查全过——2 个工具注册、7 条路由、`/status` `/state` `/ai/toggle` `/input` 的回执与门控、`openRequest` 递增、`exec.signal` 中断、9 个 disposer 串行清理。这一步抓出并修复了「工具 schema 用了标准 JSON-Schema 的 `required: []` / `required:false`，被 dsh-tools author DSL 拒绝、导致整个 effect 挂载失败」的阻断 bug。
+- **抓到助手的实跑证据（本机）**：`capture.ps1` 直接在本机跑出 `SIZE:1920 1080 1` / `MODE:hybrid` / 连续 `DATA:` 帧；用真实助手进程 + 同格式 MJPEG 写出端实测 **3 秒 49 帧（≈16 fps）**，`multipart` 边界与 JPEG 帧头逐帧匹配。这条修掉了 `$pid` 覆盖 PowerShell 只读自动变量导致助手一启动就 `ERR:` 退出的 bug（这正是「灰屏、什么都没有」的原因）。
+- **未验证（真 GUI）**：没有 DSH 桌面 GUI 进程参与；模型在真实会话里实际调用 `vd_desktop_open` / `vd_desktop_status`、`openRequest` 浮屏时序、`<img>` 是否连续解码 MJPEG、`/maximize` 起独立 WinForms 窗口、`input.ps1` 实跑与 UIPI `elevated-target` 拒绝路径、绿点真机位置与拖动/缩放手感均**未验证**。上述 38 项是 stub 上下文回执，不等于「已装上」或「已验证注入」。
 - **截图**：`screenshots.json` 目前只是真实文件名的占位，尚无真机截图。
 
 ## License

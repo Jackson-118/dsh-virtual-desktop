@@ -15,8 +15,9 @@ window.__ModuleLoader__.load({
     const CSS = `
 .dsh-vd-style-host{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none}
 .dsh-vd-panel{
-  position:fixed;z-index:1000;box-sizing:border-box;overflow:hidden;
+  position:fixed;z-index:2147483000;box-sizing:border-box;overflow:hidden;
   border:0;border-radius:14px;
+  pointer-events:auto;cursor:default;
   background:var(--dsw-alias-bg-layer-1,#202127);
   box-shadow:0 3px 10px rgba(0,0,0,.18),0 18px 44px rgba(0,0,0,.28);
   color:var(--dsw-alias-label-primary,#f3f4f6);
@@ -346,31 +347,47 @@ window.__ModuleLoader__.load({
             return areaRatio
           }
 
-          // The dot must sit at the LEFT of the chat header's "..." more
-          // button, in the same row — whether or not the sidebar is open.
-          function sidebarAnchor() {
-            const morePattern = /^\s*(\.{3}|···|…|更多|more)\s*$/i
+          // The dot is pinned to the LEFT of the "···" icon in the header's
+          // top-right icon row, vertically centred on that row. It is never
+          // placed inside or next to the sidebar panel button, and it never
+          // follows the sidebar. If the row is temporarily not in the DOM
+          // (re-render), the last known coordinates are kept instead of
+          // jumping somewhere else.
+          let dotAnchorRect = null
+          let dotAnchorAt = 0
+
+          function anchorCandidates() {
+            const morePattern = /^(\.{2,3}|···|⋯|…)$/
+            const moreLabel = /(更多|more|\.\.\.|···|⋯)/i
             const more = []
             const icons = []
             for (const root of deepRoots()) {
-              for (const node of root.querySelectorAll('button,[role=button],a,div[tabindex]')) {
+              for (const node of root.querySelectorAll('button,[role=button],[role=menuitem],a,div[tabindex]')) {
                 if (host.contains(node) || dot.contains(node) || maxlayer.contains(node)) continue
                 const rect = node.getBoundingClientRect()
-                if (rect.width < 10 || rect.width > 80 || rect.height < 10 || rect.height > 60) continue
-                if (rect.top < 34 || rect.top > 110) continue
-                const label = [node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '',
-                  typeof node.textContent === 'string' ? node.textContent : ''].join(' ')
-                if (morePattern.test(label)) more.push({ node, rect })
-                else if (rect.left > window.innerWidth - 220 && rect.left < window.innerWidth - 30) icons.push({ node, rect })
+                if (rect.width < 10 || rect.width > 60 || rect.height < 10 || rect.height > 48) continue
+                if (rect.top < 30 || rect.top > 120) continue
+                // header icon row only: the right-hand strip of the window
+                if (rect.left < window.innerWidth - 340 || rect.left > window.innerWidth - 6) continue
+                const text = typeof node.textContent === 'string' ? node.textContent.trim() : ''
+                const label = [
+                  node.getAttribute('aria-label') ?? '', node.getAttribute('title') ?? '', text,
+                ].join(' ')
+                if (morePattern.test(text) || moreLabel.test(label)) more.push({ node, rect })
+                else if (Math.abs(rect.width - rect.height) < 12) icons.push({ node, rect })
               }
             }
             if (more.length > 0) {
               more.sort((a, b) => a.rect.left - b.rect.left)
-              return more[0]
+              return more[0].rect
             }
             if (icons.length > 0) {
-              icons.sort((a, b) => a.rect.left - b.rect.left)
-              return icons[0]
+              // same row, then leftmost: the dot lines up with the whole row
+              icons.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)
+              const rowTop = icons[0].rect.top
+              const row = icons.filter((item) => Math.abs(item.rect.top - rowTop) < 10)
+              row.sort((a, b) => a.rect.left - b.rect.left)
+              return row[0].rect
             }
             return null
           }
@@ -396,33 +413,34 @@ window.__ModuleLoader__.load({
             const size = uiConfig.dotSize
             dot.style.width = size + 'px'
             dot.style.height = size + 'px'
-            // Chat view only; elsewhere the dot is completely absent.
             if (!isChatView()) {
               dot.hidden = true
+              dotAnchorRect = null
               return
             }
-            dot.hidden = false
-            const anchor = sidebarAnchor()
+            const found = anchorCandidates()
+            if (found !== null) {
+              dotAnchorRect = { left: found.left, top: found.top, height: found.height }
+              dotAnchorAt = Date.now()
+            }
+            const anchor = dotAnchorRect
             let left
             let top
             if (anchor !== null) {
-              // left of the whole icon row, vertically centered on it
-              left = anchor.rect.left - size - 10
-              top = anchor.rect.top + anchor.rect.height / 2 - size / 2
+              left = anchor.left - size - 8
+              top = anchor.top + anchor.height / 2 - size / 2
             } else {
-              // fallback: top-right of the chat content area, never over the
-              // window's OS buttons and never to the right of a panel button
-              const rect = panel.getBoundingClientRect()
-              left = window.innerWidth - 150
-              top = Math.max(50, Math.min(110, rect.top))
+              left = window.innerWidth - 168
+              top = 64
             }
             dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
             dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
-            dot.dataset.anchor = anchor === null ? 'fallback' : 'panel-button'
+            dot.dataset.anchor = found === null ? (anchor === null ? 'fallback' : 'sticky') : 'header-icons'
+            dot.hidden = false
           }
 
           function render() {
-            panel.hidden = state === 'sidebar' || state === 'minimized' || state === 'maximized'
+            panel.hidden = state === 'minimized' || state === 'maximized'
             maxlayer.hidden = state !== 'maximized' || maximizeMode !== 'layer'
             if (!maxlayer.hidden && frameObjectUrl !== null) maximg.src = frameObjectUrl
             dot.dataset.minimized = state === 'minimized' ? 'true' : 'false'
@@ -458,30 +476,30 @@ window.__ModuleLoader__.load({
             reportState()
           }
 
-          /** Strict four-state transition table from design.md §8.2. */
+          /** Three states only: floating / minimized / maximized.
+           *
+           * There is deliberately NO "sidebar" state: the close button always
+           * minimizes (the green dot turns on), and clicking the dot is the one
+           * and only way to bring the panel back. A state the dot cannot leave
+           * is exactly the bug where "clicking the green dot does nothing".
+           */
           function transition(trigger) {
             if (state === 'floating') {
               if (trigger === 'hover') return
-              if (trigger === 'close') return applyState('sidebar', trigger)
-              if (trigger === 'min') { prevState = 'floating'; return applyState('minimized', trigger) }
-              if (trigger === 'max') {
-                // Maximize whenever the user wants — the 33% gate only
-                // controls clicking through into the captured screen.
-                return applyState('maximized', trigger)
-              }
-              if (trigger === 'dot') { prevState = 'floating'; return applyState('minimized', trigger) }
-            } else if (state === 'sidebar') {
-              if (trigger === 'panel') return applyState('floating', trigger)
-              if (trigger === 'min' || trigger === 'dot') { prevState = 'sidebar'; return applyState('minimized', trigger) }
-              if (trigger === 'close') return applyState('floating', trigger)
+              if (trigger === 'close') return applyState('minimized', trigger)
+              if (trigger === 'dot') return applyState('minimized', trigger)
+              if (trigger === 'max') return applyState('maximized', trigger)
+              if (trigger === 'panel') return
             } else if (state === 'minimized') {
-              if (trigger === 'dot' || trigger === 'panel') {
-                const back = prevState === 'minimized' || prevState === 'maximized' ? 'floating' : prevState
-                return applyState(back, trigger)
+              if (trigger === 'dot' || trigger === 'panel' || trigger === 'open') {
+                return applyState('floating', trigger)
               }
+              return
             } else if (state === 'maximized') {
+              // Closing the fullscreen window returns to the corner panel.
               if (trigger === 'close') return applyState('floating', trigger)
-              if (trigger === 'min') { prevState = 'maximized'; return applyState('minimized', trigger) }
+              if (trigger === 'dot') return applyState('minimized', trigger)
+              if (trigger === 'max') return applyState('floating', trigger)
             }
           }
 
@@ -557,19 +575,9 @@ window.__ModuleLoader__.load({
             positionDot()
           })
 
-          // The right-hand sidebar panel button can be rebuilt by the shell;
-          // re-probe it on the same cadence as status instead of trusting a
-          // one-time query.
+          // The header icon row can be rebuilt by the shell at any time, so the
+          // dot is re-anchored on the status cadence instead of being wired once.
           function watchPanelButton() {
-            const anchor = sidebarAnchor()
-            if (anchor !== null) {
-              if (anchor.node.dataset.dshVdPanelWired !== '1') {
-                anchor.node.dataset.dshVdPanelWired = '1'
-                on(anchor.node, 'click', () => {
-                  if (state === 'sidebar') transition('panel')
-                })
-              }
-            }
             positionDot()
           }
 
@@ -609,41 +617,35 @@ window.__ModuleLoader__.load({
             sendInput('move', event)
           })
 
-          async function pollFrame() {
-            if (stopped) return
-            if (!frameBusy) {
-              frameBusy = true
-              try {
-                let blob = null
-                for (const url of candidates('dsh-virtual-desktop/frame')) {
-                  try {
-                    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' })
-                    if (!response.ok) continue
-                    const type = response.headers.get('content-type') ?? ''
-                    if (!type.toLowerCase().includes('image/jpeg')) continue
-                    blob = await response.blob()
-                    if (blob.size > 0) break
-                    blob = null
-                  } catch {}
-                }
-                if (blob === null) throw new Error('no-frame')
-                const next = URL.createObjectURL(blob)
-                if (frameObjectUrl !== null) URL.revokeObjectURL(frameObjectUrl)
-                frameObjectUrl = next
-                frame.src = next
-                maximg.src = next
-                frame.hidden = false
-                empty.hidden = true
-              } catch {
-                frame.hidden = true
-                empty.hidden = false
-                empty.textContent = TEXT.noCapture
-              } finally {
-                frameBusy = false
-              }
-            }
-            later(pollFrame, Math.max(80, uiConfig.frameIntervalMs))
+          // Continuous MJPEG stream instead of per-frame polling: the browser
+          // decodes whatever arrives, so motion looks native instead of stepping
+          // at the HTTP round-trip rate.
+          const STREAM_PATH = '/dsh-virtual-desktop/stream'
+          let streamAttachedAt = 0
+
+          function attachStream() {
+            const url = STREAM_PATH + '?t=' + Date.now()
+            frame.hidden = false
+            empty.hidden = true
+            frame.src = url
+            maximg.src = url
+            streamAttachedAt = Date.now()
           }
+
+          function showPlaceholder() {
+            frame.hidden = true
+            empty.hidden = false
+            empty.textContent = TEXT.noCapture
+          }
+
+          on(frame, 'error', () => {
+            showPlaceholder()
+            later(() => { if (!stopped) attachStream() }, 1400)
+          })
+
+          let lastCaptureSeq = -1
+          let lastCaptureAt = 0
+          let streamOn = false
 
           async function pollStatus() {
             if (stopped) return
@@ -663,9 +665,32 @@ window.__ModuleLoader__.load({
               controller = status.injection?.controller ?? 'human'
               aiEnabled = status.injection?.aiEnabled === true
               maximizeMode = status.maximize?.mode ?? null
+
+              // Frame pipeline: keep the MJPEG stream attached while the host is
+              // producing frames, reattach when it goes quiet, show an explicit
+              // placeholder when capture is genuinely unavailable.
+              const capture = status.capture
+              if (capture === undefined || capture === null || capture.available !== true) {
+                streamOn = false
+                showPlaceholder()
+              } else {
+                const seq = typeof capture.seq === 'number' ? capture.seq : 0
+                if (seq !== lastCaptureSeq) {
+                  lastCaptureSeq = seq
+                  lastCaptureAt = Date.now()
+                }
+                const stale = Date.now() - lastCaptureAt > 6000
+                if (!streamOn || stale) {
+                  streamOn = true
+                  attachStream()
+                }
+              }
+
               const remote = status.state
               if (remote !== state && Date.now() - lastLocalChange > 3000) {
-                state = ['floating', 'sidebar', 'minimized', 'maximized'].includes(remote) ? remote : state
+                state = remote === 'floating' || remote === 'minimized' || remote === 'maximized'
+                  ? remote
+                  : (remote === 'sidebar' ? 'minimized' : state)
               }
               // A model call to vd_desktop_open bumps a monotonic counter.
               // Comparing the counter (not a boolean) means two calls in a row
@@ -683,8 +708,8 @@ window.__ModuleLoader__.load({
 
           placePanel()
           render()
+          showPlaceholder()
           later(pollStatus, 0)
-          later(pollFrame, 0)
 
           return () => {
             stopped = true

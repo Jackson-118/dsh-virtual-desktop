@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0 (interaction + smoothness fix round)
+
+- **Fixed: capture helper died on startup.** `$pid = ...` overwrote a read-only PowerShell automatic variable, so `capture.ps1` printed `ERR:` and exited immediately — the panel only ever showed the "capture unavailable" placeholder. Renamed to `$ownerPid`.
+- **Fixed: the panel could not be dragged.** `.dsh-vd-panel` inherited `pointer-events: none` from its zero-size host, so only the resize handles (which set `pointer-events: auto`) received input. The panel now sets `pointer-events: auto`.
+- **Fixed: the green dot was a dead end.** Close used to move the panel to a `sidebar` state that the dot could only push further into `minimized`. The `sidebar` state is gone: close = minimize (dot turns green), dot = restore. Three states only.
+- **Smoother:** replaced per-frame `/frame` polling (~6 fps) with a `multipart/x-mixed-replace` MJPEG stream (`/stream`) that an `<img>` decodes continuously — measured ~16 fps end to end.
+- **Capture rewritten (hybrid):** full-screen `CopyFromScreen` (real taskbar, real live windows) with every DSH window rectangle repainted by the desktop layer (wallpaper + desktop icons captured from Progman), so there is no "DSH inside DSH" recursion. `captureMode: screen` restores the plain full-screen capture.
+- Capture helper now auto-restarts with capped backoff (0.5s → 8s) instead of staying dead until DSH restarts.
+- Panel raised to the top layer (it was being covered by the composer/taskbar) and moved above the input box by default; default size 420×262.
+- Green dot: sticky anchor next to the header `···`, so a header re-render no longer throws it at the sidebar; still chat-view only.
+- README states plainly that this is a mirror of the real desktop, not an isolated desktop: AI actions land on the real desktop, and windows hidden behind DSH are not visible in the panel.
+
 ## 0.1.0 (UI + composite-capture revision)
 
 - Capture now composites the desktop BEHIND the DSH window via `PrintWindow` (wallpaper + all non-DSH top-level windows), instead of `CopyFromScreen` which produced a recursive "DSH inside DSH" image. `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` was rejected for cross-process use (`ERROR_ACCESS_DENIED`), so it is not used.
