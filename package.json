@@ -1,7 +1,7 @@
 {
   "name": "@manbaout-08/dsh-virtual-desktop",
-  "version": "0.1.0",
-  "description": "Windows-desktop virtual desktop for DSH: a frameless live-screen panel plus an independent fullscreen window, with two model tools (vd_desktop_open / vd_desktop_status) for UI control, loopback-only capture and gated input helpers. Mouse/keyboard injection tools are deferred to a later version.",
+  "version": "0.2.9",
+  "description": "Isolated second desktop for DSH: a Windows Sandbox session with its own explorer, taskbar, Start menu and tray, streamed into the panel and driven by the guest agent. The user's own desktop, pointer and focus are never touched. The old hand-painted desktop-object layer is retired.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -28,23 +28,31 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./guest-link.mjs": "./guest-link.mjs",
+    "./sandbox.ps1": "./sandbox.ps1",
+    "./agent/*": "./agent/*",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "client.js",
+    "guest-link.mjs",
+    "sandbox.ps1",
+    "agent/*.ps1",
     "cordis.patch.yml",
     "capture.ps1",
     "input.ps1",
     "fullscreen.ps1",
     "virtualdesktop.ps1",
+    "enable-second-desktop.ps1",
     "locale/*.yml",
     "locale/*.json",
     "screenshots.json",
     "assets/*.png",
     "README.md",
     "CHANGELOG.md",
+    "design-second-desktop.md",
     "LICENSE",
     "scripts/verify-bundle.mjs"
   ],
@@ -82,3 +90,5 @@
     }
   }
 }
+
+

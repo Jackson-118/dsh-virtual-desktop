@@ -2,7 +2,8 @@ param(
     [int]$IntervalMs = 70,
     [int]$Quality = 66,
     [double]$Scale = 0.6,
-    [string]$Mode = 'hybrid'
+    [string]$Mode = 'hybrid',
+    [string]$DesktopName = ''
 )
 
 # Local screen-capture helper for dsh-virtual-desktop.
@@ -32,6 +33,21 @@ param(
 #   ERR:<message>
 
 $ErrorActionPreference = 'Stop'
+
+# compose mode (feature flag: create compose.on next to this file).
+# Instead of mirroring this screen it renders a synthetic second desktop out of
+# windows parked off-screen, so the panel shows a desktop that is not the one
+# the user is sitting on. Same stdout protocol -> index.js is untouched.
+# Both halves must be present: a half-copied install (flag without script, which
+# is what happens when the composer is added after the package was linked) would
+# otherwise kill this process on every launch and leave the panel on a
+# permanent "agent offline" loop.
+$composeFlag = Join-Path $PSScriptRoot 'compose.on'
+$composeScript = Join-Path $PSScriptRoot 'compose.ps1'
+if ((Test-Path -LiteralPath $composeFlag) -and (Test-Path -LiteralPath $composeScript)) {
+    & $composeScript -IntervalMs $IntervalMs -Quality $Quality -DesktopName $DesktopName
+    exit
+}
 
 $native = @'
 using System;
