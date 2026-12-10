@@ -12,13 +12,13 @@ Windows 桌面端 DSH 插件：把**真实本机桌面**以 JPEG 帧搬进一个
 | --- | --- | --- |
 | `floating` | 右下角无边框圆角小窗（默认 420×262），平时无按钮，hover 才出最大化 / 叉 | 整块可拖、四边四角可缩放；面积 ≤ 33% 时屏内鼠标不注入 |
 | `minimized` | 小窗完全隐藏，对话头部的绿点**点亮为绿色** | 点绿点立刻回到 `floating`（这是唯一的恢复入口） |
-| `maximized` | 小窗铺满**DSH 窗口**（`inset:0`），DSH 自己的标题栏和窗口按钮仍在（不是接管整个屏幕）；按钮图标变为「还原」 | 点叉或点还原回 `floating`；点绿点进 `minimized` |
+| `maximized` | 打开一个**带标题栏的正常窗口**（可最小化/最大化/关闭、有任务栏项），默认以最大化状态打开——「窗口全屏」而不是无边框接管 | 点叉或点右侧中部的常驻退出按钮关窗口回 `floating`；点绿点进 `minimized` |
 
-**没有 `sidebar` 态。** 叉不再把面板塞进右侧栏：`floating` 点叉 = 最小化（绿点亮），点绿点 = 浮回来。这样就不会再出现「叉掉之后绿点变绿、点它却怎么都出不来」的情况——那个 bug 的根因就是面板停在一个绿点无法离开的状态（`sidebar`）。
+**真·第二个桌面。** 打开面板时 `virtualdesktop.ps1` 用 Shell 自己的快捷键（Ctrl+Win+D）**新建并切换到一个真实的 Windows 虚拟桌面**：你的所有程序、托盘工具都留在原桌面，AI 在新桌面上打开的东西不会出现在你的桌面里；面板/全屏窗口显示的就是这块新桌面（混合抓屏，DSH 自己的窗口不在其中）。隐藏面板时用 Ctrl+Win+Left 走回 DSH 所在的桌面。**每次切换都会用微软文档化的 `IVirtualDesktopManager` COM 接口验证**（本机已实测可读取桌面 GUID），验证不通过就如实报 `switch-not-verified` 并 toast——绝不假装切换成功。全程不碰未文档化的 COM vtable，接口漂移不会把 explorer 搞崩。
 
 **客户端是单例**：DSH 会**按对话面板逐个挂载**客户端模块，旧版本每挂一次就多一个浮窗 + 一个绿点（真机上出现过 5 个绿点、3 个浮窗）。现在用 `window.__dshVirtualDesktopMount` 作锁，新挂载先销毁旧实例，屏幕上永远只有一个。
 
-绿点**固定**在窗口右上角的固定偏移（`dotRight=96` / `dotTop=56`），与头部图标行对齐，**不再探测 `···` 或面板按钮**——之前那样做，一开侧栏绿点就会闪到另一个位置。只在对**话视图**显示，插件/市场/设置页完全不出现。
+绿点**绑定在对话头部 `···` 元素的左侧**（同一行垂直居中），每 120ms 跟随该元素，开关侧栏、缩放窗口都跟着走；并有**防重叠**逻辑——任何情况下都不会压到旁边的图标上。只在对**话视图**显示，插件/市场/设置页完全不出现。
 
 浮窗右上角**只有两个按钮**：最大化在左、叉在右，**矢量图标**（不是字体符号，避免字形偏心）、透明背景、hover 才有浅色底。最大化**随时可用**（不受面积限制）；面积 > 33% 只解锁「在小屏内部用鼠标操作」，不弹窗。面板底色为不透明 `#14161b`（原先用了半透明主题变量，浅色主题下聊天文字会透过"屏幕"，看着像面板被压在文字下面）。
 
@@ -92,7 +92,8 @@ allowBuilds:
 | `POST` | `ai/toggle` | 显式开关 AI 输入注入；本版没有注入类工具，保留给后续版本与人工调用 |
 | `POST` | `interrupt` | 人一动手立即停注入、清队列、`controller = human` |
 | `POST` | `input` | 归一化 0..1 坐标的鼠标 / 键盘注入；S3 / S4 / controller 三重门控 |
-| `POST` | `maximize` | `{enabled}` 起停独立全屏窗口 |
+| `POST` | `maximize` | `{enabled}` 起停独立的全屏查看窗口（带标题栏的正常窗口） |
+| `POST` | `vd` | `{action: 'enter'|'leave'}` 真·虚拟桌面切换（Shell 快捷键 + 文档化 COM 验证） |
 
 非桌面端 `501 desktop-only`，方法不符 `405`，门控失败 `403`，字段错误 `400`。
 
@@ -158,6 +159,7 @@ dsh plugin --profile desktop remove @manbaout-08/dsh-virtual-desktop
 
 - **抓屏诊断**：助手启动参数、助手 `ERR:`、stderr、退出码都会追加到 `%TEMP%\dsh-virtual-desktop.log`（超过 200 KB 自动清空）。面板占位文字会带上宿主真实的 `capture.error`，不会再只显示一句笼统的「未检测到助手」。宿主优先使用绝对路径 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`，避免 Electron 子进程继承的 PATH 里没有 PowerShell。
 - **画面通道有回退**：优先 MJPEG 连续流；若浏览器拒绝该流，client 自动退回单帧 `/frame` 轮询，保证仍能出画面。
+- **虚拟桌面切换的验证边界**：桌面身份读取用微软文档化的 `IVirtualDesktopManager`（本机 build 26300 实测：QI、`IsWindowOnCurrentVirtualDesktop`、`GetWindowDesktopId` 全通，读得当前桌面 GUID）。创建/切换走 Shell 自身快捷键（Ctrl+Win+D / Ctrl+Win+Left），助手每次切换后都会反向验证并在失败时报 `switch-not-verified`。**代理沙箱会过滤模拟按键**，自动化测试只能验证到"诚实失败"这一层（`/vd enter` → 200 `{"ok":false,"error":"switch-not-verified"}`），真机切换效果需在 DSH 里确认一次。
 - **安全边界**：仅绑回环；抓屏数据与输入注入都不出本机。屏幕注入前 host 校验 `areaRatio > areaGate`，否则 `403 gate-closed`；人一动手发 `/interrupt`，当前输入子进程被杀、队列作废、generation 递增，旧任务即使跑完也会被丢弃。
 - **UIPI / 反作弊**：`input.ps1` 会检查前台窗口令牌是否已提权，遇到管理员窗口返回 `elevated-target` 并拒绝注入；**不碰网游反作弊场景**，不要把本插件用于此类目标。多显示器时坐标按主屏 `PrimaryScreen.Bounds` 换算。助手按 64 位进程布局编组 `SendInput`。
 - **全屏退化**：独立 WinForms 窗口起不来（无 PowerShell / 无 WinForms / 超时）时，host 返回 `mode: null`，client 自动改用 DSH 内 fixed 全屏图层并 toast 说明；这条退化路径尚未真机确认。

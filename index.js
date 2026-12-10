@@ -260,6 +260,7 @@ export function apply(ctx, rawConfig) {
       restarts: 0, restartTimer: null, streams: new Set(),
     },
     fullscreen: { child: null, mode: null, error: null, ready: [], buffer: '' },
+    vd: { action: null, ok: null, error: null, at: 0 },
     inputChain: Promise.resolve(),
     generation: 0,
     activeInput: null,
@@ -431,6 +432,62 @@ export function apply(ctx, rawConfig) {
     return waitForExit(child, cfg.inputCommandTimeoutMs)
   }
 
+  /**
+   * Real virtual-desktop switching. The helper only uses the shell's own
+   * shortcuts plus the DOCUMENTED IVirtualDesktopManager COM interface, and it
+   * verifies every switch before reporting success — a failed switch is an
+   * error, never a pretence.
+   */
+  function runVd(action) {
+    return new Promise((resolve) => {
+      const args = psArgs('virtualdesktop.ps1', ['-Action', action])
+      logLine('spawn vd: ' + action)
+      let child
+      try {
+        child = spawn(resolvePsExecutable(cfg.psExecutable), args, {
+          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch (error) {
+        session.vd = { action, ok: false, error: String(error?.message ?? error), at: Date.now() }
+        return resolve({ ok: false, error: String(error?.message ?? error) })
+      }
+      let buffer = ''
+      const timer = setTimeout(() => {
+        try { child.kill() } catch {}
+      }, 30000)
+      child.stdout.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => { buffer += chunk })
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk) => {
+        const text = String(chunk).trim()
+        if (text.length > 0) logLine('vd stderr: ' + text.slice(0, 300))
+      })
+      child.on('error', (error) => {
+        clearTimeout(timer)
+        const message = String(error?.message ?? error)
+        session.vd = { action, ok: false, error: message, at: Date.now() }
+        resolve({ ok: false, error: message })
+      })
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        const line = buffer.split('\n').map((s) => s.trim()).find((s) => s.startsWith('JSON:'))
+        let parsed = null
+        if (line !== undefined) {
+          try { parsed = JSON.parse(line.slice(5)) } catch {}
+        }
+        const result = parsed ?? { ok: false, error: code === 0 ? 'no-json' : 'vd-failed' }
+        session.vd = {
+          action,
+          ok: result.ok === true,
+          error: result.ok === true ? null : String(result.error ?? 'vd-failed'),
+          at: Date.now(),
+        }
+        logLine('vd ' + action + ' -> ' + JSON.stringify(result))
+        resolve(result)
+      })
+    })
+  }
+
   function waitForFrame() {
     if (session.capture.frame !== null && Date.now() - session.capture.at < cfg.captureTimeoutMs * 2) {
       return Promise.resolve(session.capture.frame)
@@ -464,9 +521,11 @@ export function apply(ctx, rawConfig) {
     }
     if (!cfg.fullscreenEnabled) return Promise.resolve({ mode: null, error: 'disabled' })
     try {
-      const child = spawn(cfg.psExecutable, psArgs('fullscreen.ps1', [
+      const child = spawn(resolvePsExecutable(cfg.psExecutable), psArgs('fullscreen.ps1', [
         '-IntervalMs', String(Math.max(33, Math.floor(cfg.captureIntervalMs / 2))),
+        '-Maximized',
       ]), { windowsHide: false, stdio: ['pipe', 'pipe', 'pipe'] })
+      logLine('spawn fullscreen (titled window)')
       session.fullscreen.child = child
       session.fullscreen.error = null
       session.fullscreen.buffer = ''
@@ -560,7 +619,7 @@ export function apply(ctx, rawConfig) {
         finish({ ok: false, error: 'input-timeout' })
       }, cfg.inputCommandTimeoutMs)
       try {
-        child = spawn(cfg.psExecutable, psArgs('input.ps1', args), {
+        child = spawn(resolvePsExecutable(cfg.psExecutable), psArgs('input.ps1', args), {
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
@@ -759,6 +818,7 @@ export function apply(ctx, rawConfig) {
       },
       build: { version: buildVersion },
       maximize: { mode: session.fullscreen.mode, error: session.fullscreen.error },
+      vd: { lastAction: session.vd.action, ok: session.vd.ok, error: session.vd.error },
       wire: { signal: false, tools: ['vd_desktop_open', 'vd_desktop_status'] },
       ui: {
         openRequest: session.openRequest,
@@ -923,6 +983,18 @@ export function apply(ctx, rawConfig) {
     const result = await (body.enabled ? startFullscreen() : stopFullscreen().then(() => ({ mode: null })))
     session.fullscreen.mode = result.mode
     json(res, 200, { ok: true, mode: result.mode, error: result.error ?? null })
+  })
+
+  // Real virtual-desktop switch: enter = create + switch to a fresh desktop;
+  // leave = walk back to the desktop DSH lives on. Verified by the helper.
+  route('POST', '/dsh-virtual-desktop/vd', async (req, res) => {
+    const body = await readBody(req, cfg.maxBodyBytes)
+    if (body.action !== 'enter' && body.action !== 'leave') {
+      json(res, 400, { ok: false, error: 'bad-request' })
+      return
+    }
+    const result = await runVd(body.action)
+    json(res, 200, { ok: result.ok === true, action: body.action, error: result.error ?? null })
   })
   }
 

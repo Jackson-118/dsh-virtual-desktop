@@ -38,6 +38,7 @@
     "capture.ps1",
     "input.ps1",
     "fullscreen.ps1",
+    "virtualdesktop.ps1",
     "locale/*.yml",
     "locale/*.json",
     "screenshots.json",

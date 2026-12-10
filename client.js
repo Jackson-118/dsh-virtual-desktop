@@ -123,6 +123,8 @@ window.__ModuleLoader__.load({
       maxLabel: '最大化虚拟桌面',
       restoreLabel: '还原虚拟桌面',
       exitFullscreen: '退出全屏',
+      vdEnter: '已切换到虚拟桌面：你的程序都留在原桌面。',
+      vdFail: '虚拟桌面切换失败',
     }
 
     function candidates(name) {
@@ -479,6 +481,23 @@ window.__ModuleLoader__.load({
               left = window.innerWidth - Math.max(12, uiConfig.dotRight) - size
               top = Math.max(8, uiConfig.dotTop)
             }
+            // Never sit on top of another header icon: shift left until clear.
+            const cy = top + size / 2
+            const blockers = []
+            for (const root of deepRoots()) {
+              for (const other of root.querySelectorAll('button,[role=button],div[tabindex]')) {
+                if (other === node || host.contains(other) || dot.contains(other)) continue
+                const r = other.getBoundingClientRect()
+                if (r.width < 8 || r.width > 48 || r.height < 8 || r.height > 40) continue
+                if (r.top < 20 || r.top > 130) continue
+                blockers.push(r)
+              }
+            }
+            for (const r of blockers) {
+              const ocy = r.top + r.height / 2
+              const hit = left < r.right + 2 && left + size > r.left - 2 && Math.abs(cy - ocy) < (size + r.height) / 2
+              if (hit) left = r.left - size - 8
+            }
             dot.style.left = Math.round(Math.max(4, Math.min(window.innerWidth - size - 4, left))) + 'px'
             dot.style.top = Math.round(Math.max(4, Math.min(window.innerHeight - size - 4, top))) + 'px'
             dot.dataset.anchor = node === null ? 'fallback' : 'more-button'
@@ -494,6 +513,32 @@ window.__ModuleLoader__.load({
           later(dotTicker, 120)
 
           let floatGeometry = null
+
+          // Real virtual-desktop lifecycle: opening the panel switches Windows
+          // to the dedicated desktop, hiding it walks back home. The helper
+          // verifies every switch; a failure is shown, never pretended away.
+          let vdActive = false
+
+          function ensureVdEnter() {
+            if (vdActive) return
+            vdActive = true
+            post('dsh-virtual-desktop/vd', { action: 'enter' })
+              .then((result) => {
+                if (result === null || result.ok !== true) {
+                  vdActive = false
+                  toast(TEXT.vdFail + (result?.error ? '（' + result.error + '）' : ''))
+                } else {
+                  toast(TEXT.vdEnter)
+                }
+              })
+              .catch(() => { vdActive = false })
+          }
+
+          function ensureVdLeave() {
+            if (!vdActive) return
+            vdActive = false
+            post('dsh-virtual-desktop/vd', { action: 'leave' }).catch(() => {})
+          }
 
           function render() {
             const maximized = state === 'maximized'
@@ -550,6 +595,20 @@ window.__ModuleLoader__.load({
             // render() consumes the saved geometry to restore the floating
             // position; only then is it safe to drop it.
             if (from === 'maximized' && next !== 'maximized') floatGeometry = null
+            // The real desktop follows the panel: visible = on the virtual
+            // desktop, hidden = back home. Maximizing also needs the viewer
+            // window, which the host spawns as a normal titled window.
+            if (next === 'minimized') ensureVdLeave()
+            if (from === 'minimized' && next === 'floating') ensureVdEnter()
+            if (next === 'maximized') {
+              ensureVdEnter()
+              post('dsh-virtual-desktop/maximize', { enabled: true })
+                .then((result) => { maximizeMode = result?.mode ?? null; render() })
+                .catch(() => {})
+            }
+            if (from === 'maximized' && next !== 'maximized') {
+              post('dsh-virtual-desktop/maximize', { enabled: false }).catch(() => {})
+            }
             reportState()
           }
 
@@ -816,7 +875,12 @@ window.__ModuleLoader__.load({
               const requested = status.ui?.openRequest
               if (typeof requested === 'number' && requested !== lastOpenRequest) {
                 lastOpenRequest = requested
-                if (requested > 0) applyState('floating', 'host')
+                if (requested > 0) {
+                  // The model asked for the desktop: switch to the real
+                  // virtual desktop even when the panel is already visible.
+                  ensureVdEnter()
+                  applyState('floating', 'host')
+                }
               }
             } catch {}
             watchPanelButton()

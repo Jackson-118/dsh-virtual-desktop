@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0 (real second desktop)
+
+- **The virtual desktop is now a REAL Windows virtual desktop**, not a mirror of the current screen. Opening the panel runs `virtualdesktop.ps1`, which creates + switches to a fresh desktop via the shell's own shortcuts (Ctrl+Win+D) and walks back home (Ctrl+Win+Left) when the panel hides. Your apps, tray tools and wallpaper-per-app state stay untouched on the original desktop; the AI opens things on the new one. Every switch is verified through the DOCUMENTED `IVirtualDesktopManager` COM interface (own-window GUID reads verified on this machine); a switch that cannot be verified is reported as `error: switch-not-verified`, never pretended. No undocumented COM vtables are touched, so explorer cannot be crashed by an interface drift.
+- **Maximize is a normal titled window again** (`fullscreen.ps1` rewritten): standard Sizable border with Minimize/Maximize/Close and a taskbar entry, opened maximized — "窗口全屏", not a borderless takeover. The picture inside excludes DSH windows and its own rectangle (desktop layer painted there), so it never shows itself inside itself.
+- Green dot: bound to the header `···` element with **collision avoidance** — it shifts left instead of ever sitting on top of another header icon, and follows the `···` through sidebar toggles at 120ms cadence.
+- `/status` now reports `vd: {lastAction, ok, error}`; new route `POST /vd {action: enter|leave}`; placeholder and toasts carry the real helper error.
+- Honest limits: shell-shortcut switching could not be exercised from the agent sandbox (simulated input is filtered there — the helper correctly reported `switch-not-verified` in the route test); it must be confirmed once on the real machine. Desktop identity reads (documented COM) ARE verified on this machine.
+
 ## 0.1.0 (picture actually flows)
 
 - **Fixed: the panel could never show a picture.** Two independent bugs stacked:
