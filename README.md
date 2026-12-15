@@ -45,6 +45,14 @@
 
 > 从 Git 地址安装时，电脑上需要有 **Git for Windows**，并确保 `git` 已加入 PATH。
 
+也可以在终端里安装：
+
+```sh
+dsh plugin --profile desktop add github:Jackson-118/dsh-virtual-desktop
+```
+
+安装完成后重启 DSH。
+
 ### 安装后确认
 
 重启 DSH 后，打开「设置（`Ctrl+,`）→ 左栏底部 → 虚拟桌面」，能看到「打开虚拟桌面」按钮，就说明插件已经加载。
