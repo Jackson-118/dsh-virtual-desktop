@@ -1,0 +1,114 @@
+classDiagram
+    %% ---------- 前端（client.js 模块闭包，逻辑分组） ----------
+    class ClientModule {
+        -state status
+        -dot dot
+        +getConvId() string
+        +onConversation() bool
+        +syncPage() void
+        +refreshDot() void
+        +paintDot() void
+        +flashNotice(msg) void
+        +onDotClick() void
+        +act(role) void
+    }
+
+    class Dot {
+        +status object
+        +reveal string
+        +busy bool
+        +armedLocal bool
+        +lastPid number
+    }
+
+    %% ---------- 插件服务端（index.js） ----------
+    class PluginServer {
+        -ownerPath string = %TEMP%\vd\owner.json
+        -pageFlag string = %TEMP%\vd\page-away.flag
+        -cmdPath string = %TEMP%\vd\vd-cmd.json
+        -resultPath string = %TEMP%\vd\vd-cmd-result.json
+        -cmdSeq number
+        +readStatus(conv) Status
+        +handleOpen(conv, deferShow) Result
+        +handleClose() Result
+        +handlePage(on) Result
+        +claimOwner(conv) bool
+        +releaseOwner() void
+        +writeCmd(op, params) seq
+        +waitResult(seq, timeoutMs) Result
+        +registerTools() void
+        +resetForDshSession() void
+    }
+
+    class Status {
+        +authenticated bool
+        +running bool
+        +connected bool
+        +armed bool
+        +visible bool
+        +pageAway bool
+        +occupied bool
+        +ownedByMe bool
+        +pid number
+        +width number
+        +height number
+    }
+
+    class VdTools {
+        +vd_screen() Result
+        +vd_click(x, y, button) Result
+        +vd_move(x, y) Result
+        +vd_scroll(x, y, delta) Result
+        +vd_type(text) Result
+        +vd_hotkey(keys) Result
+    }
+
+    %% ---------- 宿主（dsvd.cs 静态方法，逻辑分组） ----------
+    class DsvdHost {
+        -PageFlag string
+        -pageAway bool
+        -lastCmdSeq number
+        -settingsHidden bool
+        -suspended bool
+        -guestAlive bool
+        +Poll() void
+        +SyncSuspend() void
+        +SyncVisibility() void
+        +ProcessAutomationCmd() void
+        +Normalize(x, y, w, h) Tuple
+        +CaptureRdpToFile(path) bool
+        +DeployGuestkey() void
+        +WriteResult(seq, ok, error) void
+    }
+
+    %% ---------- 子会话注入端（guestkey.cs） ----------
+    class GuestKey {
+        -PipeName = dsvd_input
+        +Handle(cmd)$ void
+        +Key(vk, up)$ void
+        +MouseAbs(nx, ny)$ void
+        +MouseClick(nx, ny, b)$ void
+        +Wheel(nx, ny, d)$ void
+        +TypeText(utf8)$ void
+        +RawKey(vk, down)$ void
+    }
+
+    %% ---------- 文件总线 ----------
+    class FileBus {
+        owner.json
+        page-away.flag
+        vd-cmd.json
+        vd-cmd-result.json
+        vd-cap.jpg
+        status.json / ui.json / *.flag (既有)
+    }
+
+    ClientModule *-- Dot : 组合
+    ClientModule ..> PluginServer : HTTP /status /open /close /page
+    PluginServer --> FileBus : 读写
+    DsvdHost --> FileBus : 读写
+    PluginServer *-- VdTools : ctx.tools.register
+    Status ..> ClientModule : GET /status?conv=
+    DsvdHost ..> GuestKey : NamedPipe dsvd_input<br/>(M/MC/MD/MU/W/TX/KD/KU 批量行)
+    DsvdHost ..> DsvdHost : Poll 200ms
+    GuestKey ..> FileBus : guestkey.log

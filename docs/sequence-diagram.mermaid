@@ -1,0 +1,64 @@
+sequenceDiagram
+    autonumber
+    participant A as 对话A client.js
+    participant B as 对话B client.js
+    participant S as 插件服务端 index.js
+    participant H as 宿主 dsvd.exe
+    participant G as guestkey.exe (子会话)
+    participant AI as AI (MCP工具调用)
+
+    rect rgb(240,248,255)
+    Note over A,G: 功能A · 占用锁（B 被拒）
+    A->>S: POST /open {conv:A}
+    S->>S: owner.json 空 → 认主
+    S-->>A: {ok:true, status}
+    A->>S: GET /status?conv=A (100ms 轮询)
+    B->>S: GET /status?conv=B
+    S-->>B: {occupied:true, ownedByMe:false}
+    B->>B: paintDot → data-state=locked (红常亮)
+    B->>B: hover → tip "已在其他对话使用"
+    B->>S: POST /open {conv:B}
+    S-->>B: {ok:false, error:'occupied-by-other'}
+    B->>B: flashNotice "已在其他对话打开了虚拟桌面"
+    A->>S: POST /close
+    S->>H: stopHost
+    S->>S: rm owner.json (释放)
+    end
+
+    rect rgb(255,248,240)
+    Note over A,H: 功能B · 页面归属（多隐藏源叠加）
+    A->>A: 120ms 轮询 onConversation()
+    A->>A: 切到插件市场 → 锚点消失
+    A->>S: POST /page {on:true}
+    S->>S: write page-away.flag
+    H->>H: SyncSuspend: SuspendFlag||PageFlag → ParkForSettings(true)
+    Note over H: 屏外+1%不透明，RDP 不断连
+    A->>S: POST /page {on:false}
+    S->>S: rm page-away.flag
+    H->>H: RestoreFromSettings() 原位恢复
+    Note over A,H: 设置互斥(suspended.flag)/用户隐藏(hidden.flag)/owner隐藏 各自独立，任一存在即 park
+    end
+
+    rect rgb(240,255,240)
+    Note over AI,G: 功能C · 自动化命令链
+    AI->>S: vd_screen.execute()
+    S->>S: 前置检查 dsvdAlive + occupied
+    S->>H: 写 vd-cmd.json {seq, op:'cap'}
+    H->>H: Poll(200ms) 发现新 seq
+    H->>H: PING 探活 → CaptureRdpToFile(jpeg)
+    H-->>S: vd-cmd-result.json {seq, ok, w, h, capPath}
+    S-->>AI: {ok, path, width, height, base64?}
+    AI->>S: vd_click {x:960, y:540}
+    S->>H: 写 vd-cmd.json {seq, op:'click'}
+    H->>H: 归一化 nx=x*65535/(w-1)
+    H->>G: 管道 dsvd_input 写 "MC nx ny 0"
+    G->>G: SendInput(MOUSEEVENTF_ABSOLUTE|LEFT)
+    H-->>S: vd-cmd-result.json {seq, ok}
+    S-->>AI: {ok:true}
+    AI->>S: vd_type {text:"你好\nworld"}
+    S->>H: vd-cmd {seq, op:'type'} (\n 已拆为 hotkey enter)
+    H->>G: "TX 你好" + "KD 0x0D"/"KU 0x0D" + "TX world" (一次连接多行)
+    G->>G: SendInput KEYEVENTF_UNICODE / VK_RETURN
+    H-->>S: vd-cmd-result {seq, ok}
+    S-->>AI: {ok:true}
+    end

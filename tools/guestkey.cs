@@ -1,0 +1,516 @@
+﻿// guestkey.cs — 在子会话里接收宿主发来的按键指令，用 SendInput 注入到子会话桌面。
+// 只允许在子会话运行；控制台会话启动会立刻退出。
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+static class GuestKey
+{
+    // f41-T03a 构建版本戳：宿主把同一串写进 %APPDATA%\dsh-virtual-desktop\guestkey.version，
+    // guestkey.log 启动行可见，用来判断子会话里跑的是不是带自动化命令的新版
+    //（旧版对新命令静默忽略，靠 PING 探活 + 版本戳定位"没生效"）。
+    const string BuildTag = "f43-killapps";
+    const string PipeName = "dsvd_input";
+    static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
+    static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
+
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion U; }
+    [StructLayout(LayoutKind.Explicit)]
+    struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct HARDWAREINPUT { public uint uMsg; public ushort wParamL, wParamH; }
+
+    // ------------------------------------------------------------------
+    // f41-T03a：自动化注入（鼠标 / 滚轮 / Unicode 文本 / 虚拟键）常量
+    // 协议契约见 docs/f41-design.md §3.5，坐标一律 0~65535 归一化绝对值。
+    // ------------------------------------------------------------------
+    const uint INPUT_MOUSE = 0;
+    const uint INPUT_KEYBOARD = 1;
+
+    const uint MOUSEEVENTF_MOVE = 0x0001;
+    const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    const uint MOUSEEVENTF_WHEEL = 0x0800;
+    const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    const uint KEYEVENTF_KEYUP = 0x0002;
+    const uint KEYEVENTF_UNICODE = 0x0004;
+
+    /// <summary>滚轮一格的标准增量（WHEEL_DELTA）。</summary>
+    const int WHEEL_DELTA = 120;
+    /// <summary>单次 SendInput 最多投递的 UTF-16 单元数（= 200*2 条 INPUT），防长文本撞系统上限。</summary>
+    const int MaxTypeUnitsPerCall = 200;
+
+    // ------------------------------------------------------------------
+    // f43：真正退出虚拟桌面时的子会话清理（KILLAPPS）。保守口径：只结束
+    // 「本会话 + 有可见标题窗口 + 身份明确 + 非白名单」的进程；任何一项
+    // 拿不到或拿不准一律跳过，宁可漏关也绝不误杀系统进程导致子会话崩溃。
+    // ------------------------------------------------------------------
+    const string KillDonePrefix = "KILLAPPS_DONE";
+    static NamedPipeServerStream CommandPipe; // 当前管道实例，仅用于 KILLAPPS 回执
+
+    /// <summary>系统/宿主关键进程白名单（ProcessName 小写、无扩展名）。</summary>
+    static readonly string[] KillAppWhitelist = new string[]
+    {
+        // 桌面外壳与宿主/输入代理本身
+        "explorer", "guestkey", "dsvd", "deepseek harness", "credwpf", "launch_session", "layout", "cap",
+        // 会话与系统关键进程
+        "csrss", "winlogon", "services", "lsass", "svchost", "dwm", "system", "smss", "wininit",
+        "userinit", "logonui", "fontdrvhost", "sihost", "ctfmon", "taskhostw", "runtimebroker",
+        "searchindexer", "searchhost", "searchapp", "startmenuexperiencehost", "shellinfrastructure",
+        "shellexperiencehost", "applicationframehost", "textinputhost", "conhost", "audiodg",
+        "spoolsv", "dllhost", "wmiprvse", "rdpclip", "wudfhost", "smartscreen", "lockapp",
+        "systemsettings", "securityhealthservice", "taskmgr", "mmc", "regedit", "osk",
+        "magnify", "narrator", "sethc", "utilman"
+    };
+
+    /// <summary>位于 Windows 目录、但确实属于用户应用的少数可执行文件（记事本/计算器/画图等）。</summary>
+    static readonly string[] KillAppUserExeNames = new string[]
+    {
+        "notepad", "calc", "mspaint", "wordpad", "write", "charmap", "cmd",
+        "powershell", "powershell_ise"
+    };
+
+    static void Log(string s)
+    {
+        try { Directory.CreateDirectory(Dir); File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss.fff ") + s + "\r\n"); } catch { }
+    }
+
+    static void Key(ushort vk, bool up)
+    {
+        var ins = new INPUT[1];
+        ins[0].type = 1;
+        ins[0].U.ki.wVk = vk;
+        ins[0].U.ki.wScan = 0;
+        ins[0].U.ki.dwFlags = up ? 2u : 0u;
+        uint ret = SendInput(1, ins, Marshal.SizeOf(typeof(INPUT)));
+        IntPtr fg = GetForegroundWindow();
+        var cb = new System.Text.StringBuilder(128); GetClassName(fg, cb, 128);
+        var tb = new System.Text.StringBuilder(128); GetWindowText(fg, tb, 128);
+        Log("send vk=" + vk + " up=" + up + " ret=" + ret + " err=" + Marshal.GetLastWin32Error() + " fg=" + fg.ToString("X") + " cls=" + cb + " title=" + tb);
+    }
+
+    static void Handle(string cmd)
+    {
+        Log("cmd " + cmd);
+        if (cmd == "WIN") Key(0x5B, false);
+        else if (cmd == "WINUP") Key(0x5B, true);
+        else if (cmd == "ALTDOWN") Key(0x12, false);
+        else if (cmd == "ALTUP") Key(0x12, true);
+        else if (cmd == "TABDOWN") Key(0x09, false);
+        else if (cmd == "TABUP") Key(0x09, true);
+        else if (cmd == "F4DOWN") Key(0x73, false);
+        else if (cmd == "F4UP") Key(0x73, true);
+        else if (cmd == "ALTTAB")
+        {
+            Key(0x12, false); Key(0x09, false); Key(0x09, true); Key(0x12, true);
+        }
+        // ---- f41-T03a 起：以上 10 条既有命令（含 PING 的空操作语义）零改动，新命令走追加分支 ----
+        else Automation(cmd);
+    }
+
+    // ==================================================================
+    // f41-T03a：自动化注入命令实现
+    //   管道协议（宿主 dsvd.cs 批量 WriteLine，UTF-8 无 BOM，一行一条）：
+    //     M  <nx> <ny>        移动光标到归一化绝对坐标
+    //     MC <nx> <ny> <b>    移动 + 按下 + 抬起（b: 0 左 1 右 2 中；双击由宿主连发两次）
+    //     MD <nx> <ny> <b>    移动 + 按下（拖拽起点）
+    //     MU <nx> <ny> <b>    移动 + 抬起（拖拽终点）
+    //     W  <nx> <ny> <d>    移动 + 滚轮（d=格数，正=向上，一格 120）
+    //     TX <utf8 文本>      逐字符 KEYEVENTF_UNICODE 按下/抬起（行内禁止 \n）
+    //     KD <vk>             虚拟键按下
+    //     KU <vk>             虚拟键抬起
+    //     KILLAPPS            f43 退出清理：结束本会话用户应用，回一行 KILLAPPS_DONE N
+    //   未知命令只记日志、不注入，与旧版 guestkey 的静默忽略语义一致。
+    // ==================================================================
+
+    /// <summary>把一批 INPUT 一次性投递给当前子会话桌面，失败只记日志不抛出。</summary>
+    /// <param name="ins">待投递的输入事件序列（顺序即执行顺序）。</param>
+    /// <param name="tag">日志用命令标记，如 "MC"/"TX"/"KD"。</param>
+    static void SendEvents(INPUT[] ins, string tag)
+    {
+        if (ins == null || ins.Length == 0) return;
+        uint ret = SendInput((uint)ins.Length, ins, Marshal.SizeOf(typeof(INPUT)));
+        if (ret != (uint)ins.Length)
+            Log("automation " + tag + " sendinput ret=" + ret + " want=" + ins.Length + " err=" + Marshal.GetLastWin32Error());
+    }
+
+    /// <summary>构造一条鼠标 INPUT。</summary>
+    static INPUT MouseInput(int nx, int ny, uint flags, int mouseData)
+    {
+        var one = new INPUT();
+        one.type = INPUT_MOUSE;
+        one.U.mi.dx = nx;
+        one.U.mi.dy = ny;
+        one.U.mi.mouseData = unchecked((uint)mouseData);
+        one.U.mi.dwFlags = flags;
+        one.U.mi.time = 0;
+        one.U.mi.extra = IntPtr.Zero;
+        return one;
+    }
+
+    /// <summary>构造一条键盘 INPUT（wVk=0 且带 KEYEVENTF_UNICODE 时 wScan 即 UTF-16 码元）。</summary>
+    static INPUT KeyInput(ushort vk, ushort scan, uint flags)
+    {
+        var one = new INPUT();
+        one.type = INPUT_KEYBOARD;
+        one.U.ki.wVk = vk;
+        one.U.ki.wScan = scan;
+        one.U.ki.dwFlags = flags;
+        one.U.ki.time = 0;
+        one.U.ki.extra = IntPtr.Zero;
+        return one;
+    }
+
+    /// <summary>坐标钳制到 0~65535（归一化绝对值域），越界不报错直接夹紧。</summary>
+    static int ClampCoord(int v)
+    {
+        if (v < 0) return 0;
+        if (v > 65535) return 65535;
+        return v;
+    }
+
+    /// <summary>区域无关的整数解析（宿主只发 ASCII 数字，不接受千分位等宽松格式）。</summary>
+    static bool TryInt(string s, out int v)
+    {
+        return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v);
+    }
+
+    /// <summary>按钮序号 → SendInput 标志（0 左 1 右 2 中；其它值按左键，并记日志）。</summary>
+    static uint ButtonFlag(int b, bool down)
+    {
+        switch (b)
+        {
+            case 1: return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            case 2: return down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            default:
+                if (b != 0) Log("automation unknown button b=" + b + " -> left");
+                return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        }
+    }
+
+    /// <summary>该虚拟键是否需要 KEYEVENTF_EXTENDEDKEY（方向键/编辑键/Win/右修饰键等）。</summary>
+    static bool IsExtendedKey(int vk)
+    {
+        switch (vk)
+        {
+            case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+            case 0x2C: case 0x2D: case 0x2E:
+            case 0x5B: case 0x5C: case 0x5D:
+            case 0x6F: case 0x90:
+            case 0xA3: case 0xA5:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>M：移动光标（MOUSEEVENTF_MOVE|ABSOLUTE）。</summary>
+    static void DoMove(int nx, int ny)
+    {
+        var ins = new INPUT[1];
+        ins[0] = MouseInput(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        SendEvents(ins, "M");
+    }
+
+    /// <summary>MD/MU：移动 + 单键按下或抬起（拖拽用，分开两次调用即可构成拖动）。</summary>
+    static void DoButton(int nx, int ny, int b, bool down)
+    {
+        var ins = new INPUT[2];
+        ins[0] = MouseInput(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        ins[1] = MouseInput(nx, ny, ButtonFlag(b, down) | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        SendEvents(ins, down ? "MD" : "MU");
+    }
+
+    /// <summary>MC：移动 + 按下 + 抬起，三条事件同一次 SendInput 投递，保证原子顺序。</summary>
+    static void DoClick(int nx, int ny, int b)
+    {
+        var ins = new INPUT[3];
+        ins[0] = MouseInput(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        ins[1] = MouseInput(nx, ny, ButtonFlag(b, true) | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        ins[2] = MouseInput(nx, ny, ButtonFlag(b, false) | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        SendEvents(ins, "MC");
+    }
+
+    /// <summary>W：移动 + 滚轮，d 为正向上、负为向下，按 WHEEL_DELTA 换算增量。</summary>
+    static void DoWheel(int nx, int ny, int d)
+    {
+        var ins = new INPUT[2];
+        ins[0] = MouseInput(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+        ins[1] = MouseInput(nx, ny, MOUSEEVENTF_WHEEL, d * WHEEL_DELTA);
+        SendEvents(ins, "W");
+    }
+
+    /// <summary>
+    /// TX：逐字符 Unicode 注入（KEYEVENTF_UNICODE 的 wScan = UTF-16 码元）。
+    /// 代理对（emoji 等）按码元逐个投递，Windows 会自行重组，故分片时不得切断代理对。
+    /// </summary>
+    static void DoType(string text)
+    {
+        if (string.IsNullOrEmpty(text)) { Log("automation TX empty"); return; }
+        int i = 0;
+        while (i < text.Length)
+        {
+            int len = Math.Min(MaxTypeUnitsPerCall, text.Length - i);
+            // 分片尾若落在高位代理上，回退一个码元，避免把代理对拆到两次 SendInput 里
+            if (i + len < text.Length && len > 1 && char.IsHighSurrogate(text[i + len - 1])) len--;
+            var ins = new INPUT[len * 2];
+            for (int k = 0; k < len; k++)
+            {
+                ushort unit = text[i + k];
+                ins[2 * k] = KeyInput(0, unit, KEYEVENTF_UNICODE);
+                ins[2 * k + 1] = KeyInput(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            }
+            SendEvents(ins, "TX");
+            i += len;
+        }
+        Log("automation TX units=" + text.Length);
+    }
+
+    /// <summary>KD/KU：虚拟键按下 / 抬起（组合键由宿主拆成多行批量投递）。</summary>
+    static void DoVirtualKey(int vk, bool down)
+    {
+        if (vk <= 0 || vk > 0xFF) { Log("automation " + (down ? "KD" : "KU") + " bad vk=" + vk); return; }
+        uint flags = down ? 0u : KEYEVENTF_KEYUP;
+        if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+        var ins = new INPUT[1];
+        ins[0] = KeyInput((ushort)vk, 0, flags);
+        SendEvents(ins, down ? "KD" : "KU");
+    }
+
+    /// <summary>名字是否命中给定白名单（大小写不敏感，名字不带扩展名）。</summary>
+    static bool InList(string name, string[] list)
+    {
+        if (string.IsNullOrEmpty(name) || list == null) return false;
+        foreach (string s in list)
+            if (string.Equals(name, s, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 结束当前子会话中的用户应用。返回实际结束数量，skipped 返回所有因保守规则跳过的数量。
+    /// 判定链：本会话 + 自己排除 + 有可见标题窗口 + 非白名单 + 路径可读 + 非 Windows 系统目录
+    /// （Windows 目录下的记事本/计算器/画图等列入 KillAppUserExeNames 才允许结束）。
+    /// </summary>
+    static int KillChildApps(out int skipped)
+    {
+        int killed = 0;
+        skipped = 0;
+        int meId = Process.GetCurrentProcess().Id;
+        int meSession = Process.GetCurrentProcess().SessionId;
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows) ?? string.Empty;
+        Process[] all = Process.GetProcesses();
+        foreach (Process p in all)
+        {
+            try
+            {
+                if (p.SessionId != meSession || p.Id == meId) { skipped++; continue; }
+                if (p.MainWindowHandle == IntPtr.Zero) { skipped++; continue; }
+                string name = p.ProcessName ?? string.Empty;
+                if (name.Length == 0 || InList(name, KillAppWhitelist)) { skipped++; continue; }
+                string title = p.MainWindowTitle ?? string.Empty;
+                if (title.Length == 0) { skipped++; continue; }
+                string exe = string.Empty;
+                try { exe = p.MainModule.FileName ?? string.Empty; } catch { }
+                if (exe.Length == 0) { skipped++; continue; }  // 身份不明，保守跳过
+                if (winDir.Length > 0 && exe.StartsWith(winDir + "\\", StringComparison.OrdinalIgnoreCase)
+                    && !InList(name, KillAppUserExeNames)) { skipped++; continue; }
+                try
+                {
+                    p.Kill();
+                    killed++;
+                    Log("automation KILLAPPS kill pid=" + p.Id + " name=" + name + " title=" + title);
+                }
+                catch (Exception e)
+                {
+                    skipped++;
+                    Log("automation KILLAPPS kill failed pid=" + p.Id + " name=" + name + " " + e.GetType().Name);
+                }
+            }
+            catch (Exception e)
+            {
+                skipped++;
+                Log("automation KILLAPPS inspect failed " + e.GetType().Name + " " + e.Message);
+            }
+            finally
+            {
+                try { p.Dispose(); } catch { }
+            }
+        }
+        return killed;
+    }
+
+    /// <summary>KILLAPPS 执行完回一行确认，宿主收到后才允许 Disconnect。</summary>
+    static void ReplyKillApps(int killed)
+    {
+        try
+        {
+            NamedPipeServerStream pipe = CommandPipe;
+            if (pipe == null || !pipe.IsConnected) { Log("automation KILLAPPS reply no pipe"); return; }
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(KillDonePrefix + " " + killed + "\r\n");
+            pipe.Write(bytes, 0, bytes.Length);
+            pipe.Flush();
+        }
+        catch (Exception e) { Log("automation KILLAPPS reply failed " + e.GetType().Name + " " + e.Message); }
+    }
+
+    /// <summary>KILLAPPS 命令入口：清理 + 日志 + 管道确认一次完成。</summary>
+    static void DoKillApps()
+    {
+        int skipped = 0;
+        int killed = KillChildApps(out skipped);
+        Log("automation KILLAPPS killed=" + killed + " skipped=" + skipped);
+        ReplyKillApps(killed);
+    }
+
+    /// <summary>
+    /// 自动化命令分发入口。只处理 f41 新增命令；PING 保持"无副作用"语义（仅记存活），
+    /// 其余未知命令只记日志不注入。
+    /// </summary>
+    /// <param name="raw">管道收到的一整行（已由 ReadLine 去行尾）。</param>
+    static void Automation(string raw)
+    {
+        string cmd = raw ?? string.Empty;
+        if (cmd.Length > 0 && cmd[0] == '\uFEFF') cmd = cmd.Substring(1); // 防上游误带 BOM 污染首行命令
+        if (cmd.Trim().Length == 0) { Log("automation empty"); return; }
+
+        int sp = cmd.IndexOf(' ');
+        string head = (sp < 0 ? cmd : cmd.Substring(0, sp)).Trim().ToUpperInvariant();
+        string rest = sp < 0 ? string.Empty : cmd.Substring(sp + 1);
+
+        // TX 是唯一带自由文本的参数：整体取原文，绝不按空格切分
+        if (head == "TX") { DoType(rest); return; }
+
+        string[] p = rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        int nx, ny, b, d, vk;
+        switch (head)
+        {
+            case "M":
+                if (p.Length >= 2 && TryInt(p[0], out nx) && TryInt(p[1], out ny))
+                {
+                    nx = ClampCoord(nx); ny = ClampCoord(ny);
+                    DoMove(nx, ny);
+                    Log("automation M nx=" + nx + " ny=" + ny);
+                }
+                else Log("automation BAD M: " + cmd);
+                break;
+
+            case "MC":
+                if (p.Length >= 2 && TryInt(p[0], out nx) && TryInt(p[1], out ny))
+                {
+                    b = 0;
+                    if (p.Length >= 3 && !TryInt(p[2], out b)) { Log("automation BAD MC button: " + cmd); break; }
+                    nx = ClampCoord(nx); ny = ClampCoord(ny);
+                    DoClick(nx, ny, b);
+                    Log("automation MC nx=" + nx + " ny=" + ny + " b=" + b);
+                }
+                else Log("automation BAD MC: " + cmd);
+                break;
+
+            case "MD":
+            case "MU":
+                if (p.Length >= 2 && TryInt(p[0], out nx) && TryInt(p[1], out ny))
+                {
+                    b = 0;
+                    if (p.Length >= 3 && !TryInt(p[2], out b)) { Log("automation BAD " + head + " button: " + cmd); break; }
+                    nx = ClampCoord(nx); ny = ClampCoord(ny);
+                    DoButton(nx, ny, b, head == "MD");
+                    Log("automation " + head + " nx=" + nx + " ny=" + ny + " b=" + b);
+                }
+                else Log("automation BAD " + head + ": " + cmd);
+                break;
+
+            case "W":
+                if (p.Length >= 3 && TryInt(p[0], out nx) && TryInt(p[1], out ny) && TryInt(p[2], out d))
+                {
+                    nx = ClampCoord(nx); ny = ClampCoord(ny);
+                    DoWheel(nx, ny, d);
+                    Log("automation W nx=" + nx + " ny=" + ny + " d=" + d);
+                }
+                else Log("automation BAD W: " + cmd);
+                break;
+
+            case "KD":
+            case "KU":
+                if (p.Length >= 1 && TryInt(p[0], out vk))
+                {
+                    DoVirtualKey(vk, head == "KD");
+                    Log("automation " + head + " vk=" + vk);
+                }
+                else Log("automation BAD " + head + ": " + cmd);
+                break;
+
+            case "KILLAPPS":
+                // f43：退出路径专用。结束本会话用户应用后回一行 KILLAPPS_DONE N。
+                DoKillApps();
+                break;
+
+            case "PING":
+                // 既有探活命令：零副作用（不注入任何输入），仅落一行存活日志方便排障
+                Log("automation PING alive");
+                break;
+
+            default:
+                Log("automation unknown cmd: " + cmd);
+                break;
+        }
+    }
+
+    static void Main()
+    {
+        uint console = WTSGetActiveConsoleSessionId();
+        uint me = (uint)Process.GetCurrentProcess().SessionId;
+        if (me == console) { Log("skip console session " + me); return; }
+        bool created;
+        using (var mutex = new Mutex(true, "Local\\dsvd_guestkey", out created))
+        {
+            if (!created) { Log("already running session " + me); return; }
+            Log("start session " + me + " console " + console);
+            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,PING");
+            while (true)
+            {
+                try
+                {
+                    // f43：管道改双向，只为 KILLAPPS 回一行确认；原有 Out-only 客户端照常写入。
+                    using (var server = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None))
+                    {
+                        CommandPipe = server;
+                        server.WaitForConnection();
+                        using (var sr = new StreamReader(server))
+                        {
+                            string line;
+                            // f41/P3-4：这里只剥行尾 \r，不再 Trim() 两端空白 —— TX 的文本
+                            // 参数必须原样保留尾随空格（以前 Trim() 会把 "hello " 的尾空格吃掉）。
+                            // ReadLine 已经去掉 \r\n；既有的 WIN/ALT/TAB/F4/PING 全是无空格的
+                            // 纯 token，精确比较（cmd == "WIN"）语义完全不受影响。
+                            while ((line = sr.ReadLine()) != null) Handle(line.TrimEnd('\r'));
+                        }
+                    }
+                }
+                catch (Exception e) { Log("pipe " + e.Message); Thread.Sleep(500); }
+                finally { CommandPipe = null; }
+            }
+        }
+    }
+}

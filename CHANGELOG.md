@@ -1,5 +1,253 @@
 # Changelog
 
+## 0.5.22 · f54（2026-12-15 当前部署）
+
+汇总 f23～f54（宿主 `0.5.22f54`，`tools/dsvd.exe` 189,440 B；逐轮细节见交接文档 §15～§26）：
+
+- **虚拟鼠标光标动画（f54）**：新增宿主侧 owned 分层覆盖层 `CursorOverlay` + `CursorAnim`。`vd_move`（140ms easeOutCubic 滑动）、`vd_click`（双圈涟漪 420ms + 下沉）、`vd_scroll`（上下箭头 360ms）同步显示虚拟鼠标；不发/不改任何输入字节，队列上限 32，16ms 定时器空即停，空闲零开销。不 TopMost、只画在虚拟桌面窗口客户区内、点击穿透。
+- **自动化工具集 `vd_*`（f41～f47）**：`vd_status / vd_open / vd_close / vd_configure / vd_screen / vd_click / vd_move / vd_scroll / vd_type / vd_hotkey`；子会话像素坐标、命令文件 `vd-cmd.json` → 命名管道 → `guestkey.exe` → `SendInput`；失败自动重试并强制「重试同一工具、禁止回退主桌面」。
+- **单例占用锁 + 页面归属（f41/f42）**：`owner.json` 绑定占用对话；离开对话页小屏自动停靠、圆点隐藏；占用被他人持有时圆点红色只提示，设置页可强制关闭释放。
+- **退出清理（f45）**：关闭时向子会话发 `KILLAPPS` 按「宁漏勿杀」白名单清理 AI 打开的进程后再断连。
+- **标题栏卷帘动画（f26）**：小屏放大成大窗时，结尾 140ms 内真实窗口标题栏像卷帘一样摊开出现（只动快照层 Region，宿主 bounds/RDP 客户区一帧不动）。
+- **圆点行为修正（f25/f48/f51/f53）**：只认真设置卡片（≥420×300）不再误判下拉菜单；左邻锚点多路径 + 几何兜底；**打开右侧边栏时圆点直接隐藏**，关掉回 ⋮ 左边；小窗设置开着时圆点保持可见且为**绿色**、提示「虚拟桌面已随设置隐藏」。
+- **大窗设置交互（f52/f53）**：大窗开设置时不再 `SW_HIDE`，改为抬到 DSH 之上保持可见（经典 TOPMOST→NOTOPMOST、无消息泵、不抢焦点；切到别的程序不抢镜）；全屏模式降级不抬前。小窗+设置仍停靠隐藏（不断连）。
+- **双击打不开应用的诊断（f52）**：`dsvd.log` 增加 `B diag:` 采集（容器鼠标心跳、子窗口 dump、`GetDoubleClickTime()` 与双击矩形判定），只读不改输入链路。
+- **自动诊断落盘（f50）**：前端每 2s 将圆点锚点/候选/坐标快照 POST 到 `/diag`，覆盖写 `dot-diag.json`，无需开 console。
+- **实编修正（2026-12-15）**：`CursorAnim.Tick` 的 `catch (Exception e)` 与参数 `e` 重名（CS0136）→ `ex`；`UniformScale` 由 `const bool` 改 `static bool` 消除 CS0162 不可达警告。
+- **作者/仓库更名**：GitHub 用户名 `manbaout-08` → `Jackson-118`（仓库地址、author、LICENSE 同步）；npm 包名保持 `@manbaout-08/dsh-virtual-desktop`。
+
+## 0.5.22-fix (交接 §5 bug 修复，未改版本号)
+
+- **首次点击不再被窗口激活吃掉**（交接 §5.2/§5.7）：新增 `armFirstClick()`，在 `pointerdown` 捕获阶段记录意图，450ms 内 `click` 未到达就补发；圆点和设置按钮共用。修复"第一次点圆点只激活 DSH""设置页点打开却停在未运行"。
+- **`status.visible` 反映真实可见性**（§5.3）：owner 自动隐藏/大窗停车时不再谎报 `visible:true`；新增 `IsReallyOnScreen()`。
+- **大窗跟随 DSH owner 隐藏**（§5.4）：DSH 关掉/最小化时大窗挪到屏外并保持 1% 不透明（**不 SW_HIDE**，否则 RDP 会断连），DSH 回来后按原矩形恢复。
+- **首帧等待有提示**（§5.5）：揭示动画期间圆点 `busy` 呼吸、tip 显示"正在连接虚拟桌面…"，所有退出路径统一清理。
+- **小屏跟随 DSH 不再滞后/漂移**（新报问题）：`FollowOwnerMove()` 从逐帧增量累加改为相对 owner 的**绝对偏移定位**；漏采一帧不再累积误差。`ApplyMiniBounds()`/`EnterMini()` 在用户挪动小屏后重设 offset 基准。
+- 按用户拍板保持现状：§5.1 设置遮挡（等图片）、§5.6 圆点颜色语义。
+
+## 0.5.22 (首帧不再先闪黑 / 圆点真正单例)
+
+- **RDP 首帧黑块**：小屏第一次显示时，ActiveX 的 RDP 表面会在连接完成前先画一块黑底；父窗口的 Region 挖洞和 z-order 都挡不住这块独立 HWND。现在启动阶段先把 `ax` 挪到客户区外（`-4000,-4000`），form 先压到 `HWND_BOTTOM`，等 1.2 秒且 `PrintWindow` 抓到非空画面后，再把 `ax` 摆回 0,0 并 `RaiseMini()`。实测 f17/f18/f19 高速抓帧 0 个纯黑帧，设置打开时右侧直接出现活桌面。
+- **设置卡片文件不再启动即删**：`Main` 不再删除 `%TEMP%\vd\settings-panel.json`；设置明明开着时宿主也能读到卡片矩形并提前挖洞。
+- **小屏不再浮在其他软件上**：`OwnerVisibleAtMini()` 从 z-order 顶向下枚举，DSH 之前只要有别的进程可见窗口与小屏相交就收起；记事本置顶/豆包侧栏压住时小屏消失，移开后恢复。
+- **圆点单例改成共用 DOM 节点**：`buildDot()` 复用已有 `[data-dvd-dot]`，不再每次删掉重建；多个插件实例（包括 isolated world / 热重载残留）共用同一颗圆点，避免 6 颗绿点互相删除、来回闪。处理函数用 `onclick` 覆盖而不是叠加监听，一次点击只发一次请求。
+- **首帧显示路径统一**：`FinishMini`、`RestorePrepared`、`SyncVisibility` 都走 `ShowMiniWindow()`；`EnterBig`/`RestoreMiniForOwner` 会先 `RestoreRdpSurface()`，避免 RDP 表面停在客户区外。
+- 实测：连续 reload 3 次圆点始终 `1` 个、x 固定 1138；设置关掉后小屏完整 320×180、画面连续；拖 DSH 小屏相对位置固定。
+
+## 0.5.21 (设置层真正压在小屏前面 / 小屏绑死在 DSH 里 / 单圆点)
+
+- **小屏不再用静态切片伪装“在设置后面”**：设置打开时，只对宿主顶层窗口做 Region 挖洞（DSH 客户区 ∩ 小屏圆角 − 设置卡片矩形），RDP 子窗口只做圆角、不再套父窗口坐标系的 cut，避免 0.5.12 的大片黑块。真实小屏始终可见、始终是同一个 RDP 画面，设置关掉只是把洞补回去，画面不重建、不重抓、不闪。
+- **显示前先挖洞**：`FinishMini`、`SyncVisibility`、`RestorePrepared`、`RestoreMiniForOwner` 都在 `ShowWindow` 之前读取设置卡片并应用 Region；启动时强制创建 handle 后先挖洞再 Show。设置已经开着时点“打开/显示虚拟桌面”，不会再先压到设置上再“沉下去”。
+- **宿主不再抢 DSH 前台**：`HostForm.ShowWithoutActivation` 在小屏/隐藏启动时为 true；之前宿主 `Show()` 把 DSH 顶到后台、Edge/其他窗口浮上来，小屏看起来就像压到别人上面。
+- **小屏只在 DSH 真在前时露出**：新增 `OwnerAboveForeground()`，先认同进程窗口（设置弹窗等），再看 z-order；DSH 被别的应用盖住时收起小屏，DSH 回到前面时恢复。`SyncOwnerState` 每 40ms 检查一次，不再 1ms 走一遍 z-order。
+- **跟随与挖洞节流**：`FollowOwnerMove` 仍 16ms 跟随，但 Region 用 handle+矩形 key 缓存，形状没变就不重复 `SetWindowRgn`；`SyncSuspend` 40ms 检查一次设置卡片，关设置后洞补得更快。
+- **右上角只留一个圆点**：`dotAnchor()` 排除 `[data-dvd-dot]` 自身，避免圆点把自己当锚点、每帧向左跑；`purgeDots()` 清旧节点；`__dshVdDotOwner` token 让旧实例自动退出。实测连续隐藏/显示 3 轮始终 `1` 个圆点，x 固定 1138。
+- 实测：设置打开时设置卡片完整在前、右侧露出活的小屏；关闭设置后小屏恢复完整 320×180，无重新弹出；DSH 右移 120px 小屏跟随且仍在 DSH 内；其他应用置前时小屏收起。
+
+## 0.5.20 (大窗置前 / 动画压住其他窗口 / DSH 回收焦点)
+
+- **大窗显示和放大动画结束后真正置前**：新增 `RaiseBig()`，`ShowWindow + SetWindowPos(HWND_TOP) + BringWindowToTop + SetForegroundWindow + Activate`。之前 DSH 在前台时 `SetForegroundWindow` 可能被系统拒绝，大窗实际躲在 DSH 后面，看起来像“打不开/不能拉”。
+- **动画快照强制 TOPMOST**：`SnapshotOverlay.ShowNoActivate()` 显示后再 `SetWindowPos(HWND_TOPMOST)`，避免动画期间焦点切回豆包/资源管理器时，快照被其他窗口盖住，露出“别人的界面”。
+- **缩回小屏后把 DSH 拿回前台**：`ActivateDshOwner()`，避免大窗隐藏后 Windows 自动激活上一个应用，DSH 被压到后面。
+- **设置 peek 挖洞外扩 8px**：设置卡片实际矩形和前端上报有十几像素误差，按卡片挖洞会有一条小屏切片压在设置边框上；现在切洞向外扩 8px，设置完整在前，小屏只在右侧露出。
+- **圆点防消失**：前端脚本重载/入场动画被 token 取消时，`data-appear` 可能停在 `out`，按钮在但看不见；空闲态强制恢复 `in`。
+- 实测：大窗 640×360 客户区、可拖右下角自由拉伸到 856×599；放大/缩回快照均为完整 1920 桌面（左 5 列 / 右 2 列），无白条/白闪；设置页显示“隐藏虚拟桌面”、状态“显示中、1920×1080、#4”。
+
+## 0.5.19 / 0.5.18 / 0.5.17 (0.5.16 收尾)
+
+- `PrintWindow(form.Handle)` 抓整窗再按客户区裁切，替代 `PrintWindow(ax)` 的 1:1 左上角裁切；小屏、放大动画、设置 peek 都恢复完整 1920 桌面布局。
+- `SnapshotOverlay` 不透明整画布底图，消除透明色键边缘白线/粉边/花屏；`EnterBig/EnterMini` 加 `animating` 保护，避免连续点击叠加成“弹两次”。
+- 大窗 `RaiseBig`、圆点置左、设置切洞外扩等收尾修复。
+- 前端圆点 `dotAnchor()` 优先找“更新/update”，找不到取头部一排最左按钮；圆点固定在更新按钮左边，形成 4 个按钮一排。
+
+## 0.5.14 (动画帧不再抓到别的窗口 / 满帧重绘)
+
+- **动画与设置 peek 改为抓 RDP 控件本身**：`CaptureRdp()` 优先 `PrintWindow(ax.Handle)`，不再 `CopyFromScreen` 小屏区域。之前 WorkBuddy、资源管理器、浏览器压在小屏上时，放大动画会把它们的界面一起拍进去，就是用户看到的“闪一下乱七八糟的东西”。`PrintWindow` 拿到的是控件自己的客户区，被遮挡也能得到正确桌面；只有控件抓黑时才回退屏幕抓图。
+- **动画每帧整张画布重绘**：`SnapshotOverlay.SetFrameRect` 不再只 Invalidate(old ∪ new)。透明色键窗快速放大时，局部重绘会让某一帧只画出一条/几条画面，肉眼就是“几道白东西一直乱闪”；现在每帧 `Invalidate()` 全画布，并开 `DoubleBuffered`，不再出现缺帧/残影/白条。
+- **默认大窗再缩小到 640×360 客户区（外框约 656×399）**：远端仍是完整 1920×1080，按比例缩放，左侧 5 列 / 右侧 2 列的图标布局和本机桌面一致；窗口更小，仍然可以自由拉伸，拉过的大小只在本轮记住。
+- **设置 peek 防动画中间态**：`SyncSuspend()` 在小屏缩放动画期间直接 return，等 `mini animation done` 后再按稳定下来的 `form.Bounds` 抓 peek，避免截到动画中间帧、或把设置卡片拍进切片。
+- README / 桌面说明同步 0.5.14。
+
+## 0.5.13 (设置 peek 与 640 默认窗)
+
+- 小屏设置 peek 使用 RDP 控件抓图前的过渡版本：默认大窗 640×360，动画每帧整画布重绘，peek 在动画结束后再同步。
+- 设置页按钮状态修复沿用 0.5.12：未运行=打开，运行且隐藏=显示，运行且可见=隐藏；已运行时点按钮不再走 `/open` 导致“点一下反而消失”。
+
+## 0.5.12 (设置层在后面露着 / 按钮状态 / 1920 桌面布局 / 外框动画)
+
+- **设置打开时小屏不隐藏，也不盖设置**：前端把设置卡片屏幕矩形 POST 给宿主，宿主在 mini 模式抓一张当前小屏画面，用 `SnapshotOverlay` 只保留“小屏减去卡片交集”的切片，click-through topmost 显示，真实 mini 暂时 `SW_HIDE`。视觉上设置卡片完整在前面，小屏从卡片右侧/下方露一条，不再出现小屏压住设置、也不出现 Region 挖洞的大片黑块。
+- **设置页按钮反映真实状态**：未运行=「打开虚拟桌面」；运行且 `visible=false`=「显示虚拟桌面」；运行且可见=「隐藏虚拟桌面」。已运行时点按钮按 `visible` 调 `/hide` 或 `/show`，不再重复 `/open` 写 `hidden.flag`。
+- **远端恢复 1920×1080**：窗口模式不再用 640×360 远端，避免 Windows 把桌面图标重排成 6–7 列；小屏/大窗都是完整 1920 桌面的等比缩放，左侧 5 列、右侧 2 列和本机一致。
+- **放大目标改为整块外框**：`EnterBig` 快照动画目标从客户区改为 `form.Bounds`（含标题栏/边框），动画结束不再露出一条白色标题栏；大窗 `Sizable`，可自由拉伸，最小 480×300。
+
+## 0.5.11 (设置同屏最终版：小屏不隐藏、大窗会恢复前台、按钮定位核实)
+
+- **小屏模式设置打开不再隐藏（最终实现）**：0.5.10 的“彻底删掉 syncSuspend”描述不准确；0.5.11 恢复 `syncSuspend`，但按模式分流：`mode==='mini'` 一律发 `on:false`，宿主 `SyncSuspend()` 在 mini 且非 PreparedHidden 时直接 return，不写 `suspended.flag`、不 `SW_HIDE`。打开/关闭设置小屏都保持显示。
+- **大窗模式设置让位修好**：之前 `syncSuspend` 用 `state.status.mode`，切 big 后可能仍是旧 mini，导致大窗不隐藏；现在优先 `dot.status.mode`，并加 `suspendMode`，模式变化会重新发请求。设置关闭后大窗 `ShowWindow + BringWindowToTop + SetForegroundWindow + FocusRdp`，不会躲在 DSH 后面。
+- **设置弹层检测加强**：除 `.AnXs9G_overlay` / `[role="dialog"]` / `[aria-modal]`，再认设置页「打开配置文件」按钮；DSH 改 class hash 后仍能识别，大窗让位不会失效。
+- **圆点位置核实**：当前 DSH 新版「更多操作」左边那个按钮 UIA 名是「会话面板」，不是「检查更新」；`dotAnchor()` 仍优先 aria 含“更新/update”，找不到再按几何取最近按钮。实测圆点落在「会话面板」左边，一排 4 个。
+- **放大不再出现白色标题栏**：切 `FormBorderStyle=Sizable` 会重建 HWND，WinForms 会在切完后把窗口重新 Show 出来；DWM 白色标题栏不吃 `Opacity=0`，会一直盖在快照上。现在所有边框/位置设置完再 `SW_HIDE` 一次，动画全程只留快照层。
+- **快照边缘不再带白线/白角**：小屏抓图 `src` 往里收 1px，避免把 client 边缘的 DSH 白底拍进去；`SnapshotOverlay` 增加圆角裁剪，动画从 10px 圆角渐变到 0（缩回反向），白色圆角三角形被裁掉，不会放大成白边。
+- **单实例闸门**：`dsvd.exe` 启动加 `Local\dsh-virtual-desktop-dsvd` Mutex；插件状态文件偶尔把活着的旧宿主看成已退出时，第二次启动会直接退出，不会再出现小屏+大窗两个宿主同屏、“弹两次”。
+- README / 桌面说明同步 0.5.11。
+
+## 0.5.10 (圆点让位更新按钮 / 缩回不闪白 / 拉伸防白条 / 图标同大 / 设置不藏小屏)
+
+- **圆点移到「检查更新」左边**：DSH 新版在「更多操作」左边新增了更新按钮，旧代码固定 `left-30` 正好压在更新按钮上。现在 `dotAnchor()` 按几何位置找「更多操作」左侧最近的那个按钮（更新），圆点再放到它左边，一排正好 4 个：圆点、更新、更多、侧栏。
+- **大窗缩回小屏不再闪白标题栏**：`FinishMini(target, keepHidden:true)` 在 `Sizable→None` 重建 HWND 时不再 `ShowWindow`；`EnterMini` 先 `SW_HIDE` 再切边框，动画结束才显示小屏，避免那一下白色标题栏/边框。
+- **快照多盖 240ms**：动画结束宿主 `Show` 后，RDP 还要一两帧才画好；快照层从 70ms 延长到 240ms，最后一瞬间不会露白条、黑块或左上角裁切。
+- **手动拉伸加防白预览**：`ResizeBegin` 时先抓当前 RDP 画面盖在客户区，窗口怎么拉都由这张图跟着缩放；松手后等 220ms、RDP 画好再揭开。拉伸过程中不会再出现右半边白块。
+- **窗口模式远端子会话改 640×360**：与大窗客户区 1:1，桌面图标不再被 1600→640 缩成 18px；小屏 320×180 正好整数 2 倍，SmartSizing 不会只显示左上角一块。全屏模式仍用 1920×1080 1:1。
+- **设置打开不再隐藏小屏**：前端删掉 `syncSuspend` 自动 `suspend`；小屏固定在 DSH 右下角，设置卡片在中间，两者不重叠。圆点在弹窗打开时只禁用点击，虚拟桌面继续显示。大窗模式下设置仍按原逻辑让位。
+- README 同步窗口分辨率、圆点位置、设置行为。
+
+## 0.5.9 (默认大窗 16:9 / 子窗重排 / 动画黑块与花屏 / 插件重复路由容错)
+
+- **默认大窗改 640×360 客户区**（严格 16:9，外框约 656×399），工作区居中；不再一上来 1600×900 盖住桌面。大窗保持 `Sizable`，最小 480×300，不设最大尺寸，用户拉过的大小会被记住。
+- **修 RDP 内部子窗不跟随**：`ForceRdpLayout` 现在同时重排 `UIMainClass`、`UIContainerClass`、`IHWindowClass`、`OPContainerClass`、`OPWindowClass`；否则 1600×900 会被 1:1 裁进小窗，只剩左上角、图标巨大。
+- **动画层改回固定画布 + 透明色键**：`BackColor/TransparencyKey=Magenta`，不再使用 `Opacity`（两者冲突会让未绘制区域变黑）；画布铺满工作区后全程不动，只改帧矩形并局部重绘，修掉黑块、花屏、白条和“弹两次”。
+- **动画实测**：小→大 24 帧 / 385ms，大→小 21 帧 / 325ms，约 60fps。
+- **小屏按钮**：纯白矢量线、圆角、无底板/白边、hover 手型；标题栏小鲸鱼 `dsh.ico` 保留。
+- **插件重复路由容错**：DSH 热重载/重复装载时旧实例未 dispose，`/dsh-virtual-desktop/status` 会报 `duplicate exact route`；`route()` 现在捕获这个错误并复用旧路由，不再让整个插件变成“异常”。
+
+## 0.5.8 (动画不抖 / 小屏真正绑进 DSH)
+
+- **快照层改成固定画布**：以前每帧 `SetBounds` 移动快照窗口，DWM 每帧重定位，肉眼就是“屏幕在抖”。现在动画层一次铺满起点∪终点，窗口全程不动，只改画布里的绘制矩形；窗口位置固定，缩放由画布内部完成。
+- **快照层不再挂宿主 Owner**：宿主动画期间会 `SW_HIDE`，owned window 会被系统一起藏掉，导致前几帧只剩桌面。快照层改成独立 `TopMost + ToolWindow`，宿主隐藏也能正常显示。
+- **快照改 GDI+ `DrawImage`**：透明分层窗口上 GDI `StretchBlt` 在这个环境不落到彩色层，画面会完全透明；换成 GDI+ 双线性绘制，实测 23 帧 / 0.40s，约 58fps。
+- **小屏位置改成相对 DSH 的本地偏移**：前端 `area` 的 `window.screenX` 在拖动时可能滞后；宿主记下“area - owner 当时的位置”，移动时只按 owner 位移重算一次，避免 FollowOwnerMove 和 ui.json 双重平移。
+- **去掉 320px 大位移忽略**：快速拖动 DSH 时不再漏帧；只有 owner 恢复时才走 `RestoreMiniForOwner` 单独处理位移。
+- **再加两层边界**：活动区同时夹在 DSH 主窗和当前屏幕工作区内，DSH 拖到屏幕边缘外时小屏不会跟着跑丢。
+
+## 0.5.7 (小屏↔大窗：完整桌面 / 不闪标题栏)
+
+- **子会话分辨率改为 1600×900**（320×180 的整数 5 倍），大窗客户区也是 1600×900：大窗 1:1 不裁右边/下边，小屏按 5 倍缩放得到完整桌面；不再出现“图标巨大、只看到左上角一块”。
+- **小屏快照改用 `PrintWindow(宿主 HWND)`**：`CopyFromScreen` 抓小屏时拿到的是 RDP 未缩放的 1:1 左上角裁切，放大动画里会变成巨大图标；改抓宿主窗口后，小→大第一帧就是完整桌面。
+- **切换边框后再次 `SW_HIDE`**：`FormBorderStyle` 从 `None` 切 `Sizable` 时 WinForms 会重建 HWND 并把窗口重新显示，导致动画期间闪白标题栏；现在改完边框、位置后再隐藏一次，整个 380ms 只看到快照层，动画结束才 `Show`。
+- 保留 0.5.6 的 GDI `StretchBlt` + 1ms Timer 快照动画；实测小→大 24~25 帧 / 0.39~0.40s，大→小 20~21 帧 / 0.33s。
+- **小屏位置、按钮、设置层级、owner 跟随逻辑不变**。
+- **大窗改为固定边框固定 1600×900 客户区**：拖拽缩放/最大化会让 RDP 重新裁切，所以先锁死尺寸，保证任何一次放大都是完整桌面。标题栏 `✕` 仍只缩回小屏。
+
+## 0.5.6 (小屏↔大窗 60fps 丝滑动画)
+
+- **动画期间不再逐帧改宿主窗口**：小→大先把宿主一次性摆到最终大窗位置并 `Opacity=0`，只让独立的 `SnapshotOverlay` 从 320×180 放大到 1766×949；大→小先把宿主一次性收回小屏并透明，只让大窗快照缩回。RDP ActiveX 和 WinForms 布局全程不参与逐帧 resize，卡顿的根因被移除。
+- **快照改 GDI `StretchBlt`**：WinForms/GDI+ 的 `DrawImage` 在本机放大到 1766×949 时单帧要 20~100ms；改为缓存源 HBITMAP + 目标 DC 的 `StretchBlt(HALFTONE)`，单帧约 1~9ms。
+- **1ms 动画计时器 + 立即 `Update()`**：每帧 `SetBounds` 后同步 `Update()`，实测小→大 23 帧 / 0.39s，大→小 21 帧 / 0.33s，帧间隔稳定在 15~16ms（约 60fps），不再出现明显的一帧一帧。
+- **不隐藏 RDP 控件**：动画只靠宿主 `Opacity=0` 隐藏，ActiveX 保持可见并完成一次性 resize；动画结束恢复 `Opacity=1` 并强制 `ax.Invalidate()/Update()`，避免大窗只剩左上角 320×180、其余全黑。取消动画时也会恢复宿主透明度。
+- 小→大 380ms、大→小 320ms，保持 smoothstep 起落缓动；标题栏/小屏按钮仍按原来的语义出现。
+
+
+## 0.5.5 (DSH 启动即关闭 / 圆点首次揭示动画)
+
+- **新进 DSH 默认虚拟桌面关闭**：插件加载时按 `process.pid` 区分「DSH 新启动」和「同进程热重载」；新进程会结束上一轮残留的 `dsvd.exe`，清掉 `hidden/suspend/dot-armed/ui` 状态，并把 `view.json` 回到 mini。新进 DSH 不再出现「已打开但隐藏」的宿主。
+- **圆点按需出现**：新增 `%TEMP%\vd\dot-armed.flag` 和 `status.armed`。没有从设置里打开过虚拟桌面时，右上角完全没有圆点；设置里点「打开虚拟桌面」后才会挂载圆点。
+- **首次打开揭示动画**：设置里打开时 `POST /open {deferShow:true}`，宿主和子会话先连上但窗口视觉隐藏；隐藏不能用 `SW_HIDE`/`Opacity=0`/挪出屏幕（RDP ActiveX 会 15 秒断连），改为留在小屏原位置、`Opacity=0.01`。前端圆点 520ms 淡入放大（绿点），停 480ms，再用 650ms 慢慢变灰；圆点动画可以在设置弹窗开着时播放，确认设置弹层已关闭后才 `POST /show` 放出 320×180 无边框小屏，避免小屏盖住设置。
+- **小屏↔大窗快照动画**：切换前先 `CopyFromScreen` 抓一张客户区，用独立的 `SnapshotOverlay` 盖住 RDP ActiveX 的逐帧 resize；窗口按 smoothstep 380ms 放大 / 260ms 缩回，结束后再揭开真实画面。这样 RDP 控件不会在每一帧重绘时闪白。抓图前先隐藏小屏按钮，避免把 ✕/⤢ 拍进快照。
+- **宿主支持 `--hidden`**：`dsvd.exe --hidden` 启动时写 `hidden.flag`，以 1% 不透明度留在原位预连接；专门给上面的“先连上但不出现”用。`--probe` 仍只打印凭据。
+- **真关闭清圆点**：`/close` 会删 `dot-armed.flag`，下次新进 DSH 仍是“关闭 + 无圆点”。
+
+## 0.5.4 (小屏去白边 / 跟手 / 设置层级 / 键盘焦点)
+
+- **小屏去掉 DWM 白色外框**：不再给无边框小窗加 `WS_THICKFRAME`，DWM 圆角偏好 + 零扩展边框，屏幕截图四角圆润且没有白边；按钮保持纯白矢量线，无底板、无白色描边。
+- **小屏跟手**：拖 DSH 主窗时宿主每 16ms 读 owner 的真实窗口矩形，小屏按同样的 dx/dy 贴身走；拖拽期间忽略前端有延迟的 `ui.json area`，避免前端和宿主各平移一次把窗口甩飞。owner 最小化恢复/跨屏瞬移超过 320px 时不跟随，下一帧再按 area 夹回 DSH 聊天区。
+- **设置层级**：DSH 设置不是独立 HWND，而是主窗口内的 `.AnXs9G_overlay`。前端 300ms 检测到设置遮罩打开就 `POST /suspend {on:true}`，宿主连小屏和覆盖层一起隐藏；设置关掉立即恢复原形态和原位。`RaiseMini` 不再在 `GetWindow(GW_HWNDPREV)=0` 时用 `SetWindowPos(NULL)` 把小屏顶成 HWND_TOP。
+- **DSH 关闭/最小化/切虚拟桌面**：owner 不可见、`IsIconic` 或 DWM `DWMWA_CLOAKED` 时小屏一起隐藏，恢复后再显示，不再孤零零留在桌面。
+- **大窗键盘进子会话**：`AxRdp` 重写 `WndProc`，收到 `WM_LBUTTONDOWN` 就把焦点交给 RDP 的 `UIMainClass`/`IHWindowClass`；点回本机桌面焦点自然回本机。Alt / Alt+Tab / Alt+F4 也通过 `guestkey` 注入子会话。
+- **标题栏鲸鱼**：`dsh.ico` 多尺寸黑鲸鱼通过 `WM_SETICON` 同时设置 small/big icon，大窗标题栏标题左侧恢复小鲸鱼。
+- **输入代理快捷方式**：桌面 `0DSH输入代理.lnk` 移到插件 `tools\` 下并设为隐藏，不再占桌面。
+
+## 0.5.3 (设置让位 / 图标按钮 / Win 键真正进子会话)
+
+- **设置弹窗永远压住虚拟桌面**：设置不是独立窗口，而是 DSH 主窗口里的 DOM 模态，外部窗口没法靠 Z 序钻到它下面。现在网页侧 300ms 检查一次全局弹窗，弹窗打开就 `POST /suspend {on:true}`，宿主把主窗体和覆盖层一起 `SW_HIDE`；设置关掉立刻恢复原来的形态和位置（小屏/大窗都记得）。`Application.Run` 会把启动时隐藏的窗体重新显示，所以 `Shown` 事件和 `SyncSuspend` 每 200ms 都会再压一次，避免闪一下。
+- **小屏右上角两颗按钮彻底去底板**：不再画白色/灰色圆角实底，只保留白色 4.6px 圆头描边做「光晕」+ 深色 2.0px 图标；鼠标移上去图标放大 1.08，光标变手型。按钮仍是 28×28，位置距右上角 4px，间距 6。
+- **小屏 ✕ 后圆点立即变绿**：前端圆点状态轮询 2500ms → 400ms；宿主点 ✕ 是同进程直接写 `hidden.flag`，状态文件在 1 帧内更新，实测 0.8s 内已绿。
+- **Win 键真正只进虚拟桌面**：RDP ActiveX 在窗口模式下不接管系统键，按 Win 会同时弹本机开始菜单和子会话开始菜单。现在宿主装 `WH_KEYBOARD_LL` 低级键盘钩子：大窗在前台时吞掉 `VK_LWIN/RWIN`，通过命名管道 `dsvd_input` 发给子会话里的 `guestkey.exe`，由它用 `SendInput` 注入。配合 `allowBackgroundInput=false`：点回本机桌面后 RDP 不再后台收键，Win 恢复本机。
+- **新增 `tools/guestkey.exe`**：只在子会话运行（控制台会话自动退出），命名管道常驻，收到 `WIN/WINUP` 注入 Win 键；`PING` 用于宿主探活。安装时放到 `%APPDATA%\dsh-virtual-desktop\guestkey.exe`，并在桌面和「启动」文件夹各放一个快捷方式；子会话登录会自动启动，桌面的 `0DSH输入代理` 可在代理意外退出时手动拉起。
+- **大窗聚焦更稳**：`FocusRdp()` 先找 RDP 的 `UIMainClass`/`IHWindowClass` 子窗口再 `SetFocus`，`form.Activated` 时重新抓一次；`ax.TabStop=true`。
+- 删掉无效的 `KeyboardHookMode` 设置（当前 ActiveX 版本没有这个属性，写了也不会生效）。
+
+## 0.5.2 (小屏不再被宿主窗口盖住 / 不再飞屏)
+
+- **修「小屏被 DSH 窗口盖住、只剩一片白」**：以前只按进程名找 `DeepSeek Harness` 的主窗口当 owner，窗口重建或前台换成别的宿主时就挂错。现在优先取「点按钮那一刻的前台应用窗口」的根 owner（设置弹窗也能正确回到主窗），并且每 2 秒检查一次 owner，窗口没了就重新认、重新挂，再把小屏提回最前（不抢焦点）。
+- **修最小化时把 area 算成 -32000**：Chromium 最小化会把 `screenX/screenY` 报成 -32000，前端原来照算，宿主再把小屏夹到 -31046。现在前端在 `visibilityState=hidden` 或坐标 < -10000 时直接跳过；宿主也校验 area 必须和屏幕相交、尺寸合理，不合法就退回主屏工作区。
+- **修 `/view` 只传 area 时被编造成 `0,0,448×252`**：现在只写 area，不写 rect；宿主没有 rect 就按 area 右下角自己摆，不会跑到左上角。
+- 小屏右上角 ✕ / 放大图标再加大加粗（线宽 1.9、✕ 半宽 6.3、箭头 6.4×4.8），按钮仍是 28×28 浅色实底。
+- 显示小屏后主动提到 owner 之上（`SetWindowPos HWND_TOP`，`SWP_NOACTIVATE`），避免刚打开时被前台窗口压住。
+
+## 0.5.1 (小屏收口：位置、圆角、按钮和大窗语义)
+
+- **修「小屏卡在中间、往右拖不动」**：原来拿右栏 `.acoR2W_panel` 的 `left` 当右边界，可右栏收起后它仍留在 DOM 里、宽度还是 576，于是聊天区被误判成只有 412 宽。改成用正文列 `.an3WzG_body` 的实时宽度，只有右栏真的贴着正文右边（展开态）才把 `panel.left` 当边界；收起时小屏可以横跨整个对话区（实测 988px 范围内随便拖）。
+- **小屏缩到 320×180**（还是 16:9），默认贴在对话区右下。
+- **小屏四角改圆角**：`SetWindowRgn` 圆角裁切（半径 10），DWM 圆角在无边框 ToolWindow 上不生效，所以走 Region；覆盖层的透明底也按同一圆角走，四角点不到。
+- **右上角两个按钮重画**：实色浅底（不再半透明透出深色桌面）、28×28、圆角 9、右上边距 8、间距 6；图标改成自己画的矢量线（✕ 与双斜箭头），线宽 1.7、端点圆头、几何居中，不再用 Segoe 字体图标。
+- **大窗右上角的 ✕ 不再真关**：只缩回小屏（`FormClosing` 拦 `UserClosing`，`e.Cancel=true` 后 `EnterMini`），宿主和子会话都留着；真关闭只有设置里的「关闭」（taskkill /F）。
+- **真关闭后下次重开回到小屏**：`/close` 会把 `view.json` 写回 `mini`。
+- **位置记忆**：放大前记住小屏停在哪，大窗按 ✕ 缩回来还在原位；大窗自己的尺寸/位置也记住，再点放大还是上次拉的大小。
+- 大窗最小尺寸从 800×500 放宽到 480×300，拉伸更自由。
+- 去掉「设置弹窗出现就暂停小屏」的试验逻辑（它会让刚点开虚拟桌面时看不到小屏）。
+
+## 0.5.0 (无边框小屏)
+
+- **虚拟桌面多了一个「小屏」形态。** 从设置里第一次打开、或点圆点打开时，默认是 368×207 的无边框小屏：无标题栏、不进任务栏、不抢焦点（`WS_EX_NOACTIVATE`），挂在 DSH 主窗口下当 owned window，始终压在这一个 DSH 窗口的聊天内容之上；只看得见，点不动里面的东西，只能拖着走。
+- **小屏被关在聊天区里。** 网页侧算出可用矩形（左不过左侧栏竖线、右不过右侧栏展开后的左界、上不过标题栏、下不过输入框上方），随 DSH 窗口一起换算成屏幕坐标；宿主拖动时按这个矩形夹边，拉不出去。
+- **悬停右上角出两个浅色按钮：** `✕` 只隐藏（写 `hidden.flag`、圆点变绿、连接和子会话都留着，再点绿点回来还是小屏）；`⤢` 直接放大成现在那个大窗口，小屏消失。
+- **记住上次形态。** 小屏被叉后点绿点 → 还是小屏；放大成的大窗被叉掉（真关闭）后点绿点 → 还是大窗，回来的位置和大小按上次。
+- **大窗标题栏双击 → 缩回小屏**，不用去设置里绕。
+- 小屏画面是同一个 RDP 控件的实时缩放（`SmartSizing`），不是截图、不是假图标层：图标、壁纸、任务栏都对得上。
+- 输入屏蔽用一个独立的 layered 覆盖窗（`UpdateLayeredWindow`，整面 alpha=1）吃掉鼠标，只有那两颗按钮是实心的；底部 RDP 收不到点击，键盘也进不去。
+
+## 0.4.1 (把「藏起来」和「真关掉」分清楚)
+
+- **设置里多一行「窗口」**：`显示中` / `已隐藏` / `未运行`，和「虚拟桌面：已连接」分开看。以前只看「已连接 #2」，藏起来和真关掉长得一样，很容易以为没关。
+- **隐藏 ≠ 关闭**：绿点只藏窗口（`ShowWindow(SW_HIDE)`，任务栏和 Alt+Tab 里都没有，子会话还连着）；设置里的「关闭」是真结束宿主 + 断开子会话（`qwinsta` 里 #2 立刻变 `Disc`）。
+- **设置里点「关闭/隐藏」后圆点立刻换色**，不再等 2.5 秒轮询。
+- **`显示虚拟桌面`**：运行中且已隐藏时，按钮文案变成「显示虚拟桌面」，点它是 `/show` 秒开（实测 706ms，pid 不变），不会重新连一遍。
+- **关闭前先认进程名**：`stopHost()` 用 `tasklist /FI "PID eq n"` 确认那个 pid 确实是 `dsvd.exe` 才 kill，防止 DSH 重启后 status.json 里的旧 pid 被别的程序复用、误杀别人的进程；关闭时顺手删 `hidden.flag`。
+- 没在跑的时候「关闭」按钮是灰的（disabled）。
+
+## 0.4.0 (右上角小圆点：隐藏 / 打开虚拟桌面)
+
+- **「更多操作」左边多了一颗状态圆点。** 24×24 的透明按钮里放一颗 7px 圆点，用 rAF 每帧贴着 `button[aria-label="更多操作"]` 的左边缘摆（`left = 按钮.left - 30`），所以开合右侧边栏、拉窗口时它跟那三个点一起动 —— 逐帧采样 26 帧，间距恒为 6px，没有跳帧。
+- **颜色是状态，不是装饰。** 灰 `#c6c9d0` = 虚拟桌面窗口在屏幕上；绿 `#25b06c` + 一圈淡绿光晕 = 没有窗口（被叉掉或被圆点藏起来）。2.5 秒轮询一次 `/status`，状态变了自动换色。
+- **悬停：** 圆点自身 `scale(1.4)`，180ms 贝塞尔曲线过渡；同时弹出跟 DSH 原生一样的深色胶囊提示，灰点写「隐藏虚拟桌面」、绿点写「打开虚拟桌面」。
+- **点一下：** 灰点 → `POST /hide`，宿主把窗口 `ShowWindow(SW_HIDE)` 收起来，**不断开子会话、不退出进程**，再点绿点 `POST /show` 秒开（不用重连）；绿点且宿主没在跑 → 走原来的 `/open`。
+- **宿主侧：** `dsvd.exe` 每 200ms 看一次 `%TEMP%\vd\hidden.flag`，状态变化才调 `ShowWindow`，并往 `status.json` 写 `visible`；插件 `/status` 一并透出。设置里的「关闭」还是真关闭（taskkill），两者分开。
+- **设置弹窗打开 / 任何 `[role=dialog]` 出现时圆点自动隐藏**，不会浮在灰色遮罩上。
+
+## 0.3.3 (换成 DSH 鲸鱼图标，任务栏并进 DSH)
+
+- **窗口/任务栏图标换成 DSH 的鲸鱼。** 从 `DeepSeek Harness.exe` 里按 16/24/32/48/64/128/256 七个尺寸抽出原图标，打成 `tools/dsh.ico`；`dsvd.exe` 启动时从同目录读它，标题栏和任务栏都用这一套，跟 DSH 一模一样。
+- **标题栏只留「DSH 虚拟桌面」。** 去掉了「  ·  已连接 #2」这类后缀，连接成功也不再改标题（之前 Poll 每次状态变化都拼一遍）。
+- **任务栏跟 DSH 合成一个按钮。** 调 `SetCurrentProcessExplicitAppUserModelID("electron.app.DeepSeek Harness")`，把宿主进程的 AUMID 设成 DSH 那个；任务栏实测从两个按钮变成「DeepSeek Harness - 2 个运行窗口」，悬停可在这两个窗口之间切，等于挂在 DSH 底下的第二个窗口，不再单独占一格。
+- **顺带把 `tools/` 的交付清单补上 `dsh.ico`**，`package.json` 的 files 本来就带整个 `tools` 目录，不用改。
+
+## 0.3.2 (修「点过虚拟桌面，灰底一直不消失」)
+
+- **灰底卡死的根因：** 0.3.1 是把内容塞进 DSH 自己的 `.AnXs9G_options` 里、还手动改它页签的 `AnXs9G_active` class。React 并不知道我们动过 DOM，它下次重渲染又把选中态加回去，于是「通用设置 / 模型 / 虚拟桌面」能同时亮着灰底，点别的页签也压不下去；塞在 React 管理的容器里还会干扰它卸载节点。
+- **改法一：内容不再进 React 的 DOM。** 我们的页面改成一层 `.dvd-overlay`，挂在 `<body>` 上，用 `.AnXs9G_options` 的 `getBoundingClientRect()` 定位，尺寸位置每 250ms 跟一次（改窗口、改缩放都不会错位）。React 那棵树的子节点一点没动，开关弹窗绝不会再被卡住。
+- **改法二：不碰 DSH 的选中态 class。** 页签按钮只借非 `active` 的 class；我们自己打开时加 `dvd-nav-on` 上灰底，同时给面板挂 `dvd-open`，用一条 CSS `.AnXs9G_panel.dvd-open .AnXs9G_navCell[aria-current="true"]{background:transparent!important}` 把原来那项的灰底压掉 —— 全程零 class 改写，切页签立刻恢复正常。
+- **改法三：浮层不穿透点击。** 浮层自己吃掉 `pointerdown / mousedown / mouseup / click / wheel`，不会触发 DSH「点遮罩关弹窗」，滚轮也只滚卡片。
+- **修复验证（CDP 实测）：** 打开 → 只剩「虚拟桌面」一项灰底；点「通用设置」→ 浮层消失、只剩「通用设置」灰底、右栏原生内容完整回来；再开再关 ✕ → `panel:false / overlay:false / 无残留遮罩`；点「打开虚拟桌面」14 秒后 `已连接 / #2 / 1920×1080`。
+
+## 0.3.1 (搬进 DSH 设置，不再浮在右下角)
+
+- **删掉右下角悬浮胶囊。** 那颗「虚拟桌面」在聊天区外面飘着，跟 DSH 自己的 UI 不是一套东西；现在完全移除，只在设置里出现。
+- **设置里新增一页「虚拟桌面」。** 挂在「账号与余额 / 通用设置 / 模型 / 内置插件 / Agent 预设 / 桌宠配置」后面，图标用 `dsw-icon-compare-split`，页签高度 40、字号 14、圆角 12 全部沿用 DSH 自己的 nav 样式（直接克隆它的按钮节点和 class）。
+- **内容区照 DSH 的卡片排版。** 20px 圆角、`1px solid rgba(0,0,0,.16)` 细边、13px 正文、40px 行高，分两张卡：连接状态（登录认证 / 虚拟桌面 / 子会话 / 分辨率 + 打开·关闭）和性能（画质 / 优先级 / 窗口 + 应用）。
+- **切页签、关弹窗都不留痕。** 点 DSH 自己的任意页签会自动收起我们的内容并还原原来的 DOM；设置弹窗关掉再开、React 重渲染后会自动把页签补回去，并且只补一个（之前用 `data-dvdEntry` 大小写不一致，导致注入成百上千个，已改成 `data-dvd-entry` 并加去重）。
+
+## 0.3.0 (真子会话，假屏幕全拆)
+
+这一版把「假装是桌面」的东西全删了，只留一条真链路：Windows 子会话 + 本机 RDP 控件。
+
+- **假屏幕清零。** `capture.ps1` / `compose.ps1` / `fullscreen.ps1` / `input.ps1` / `sandbox.ps1` / `virtualdesktop.ps1` / `guest-link.mjs` / `agent/*` / `tools/vdd/*`（Parsec 虚拟显示器 + 自绘图标层）全部移出插件，`tools/` 只剩 `dsvd`、`credwpf`、`layout` 三个真用得上的。
+- **画面就是子会话本身。** 宿主 `dsvd.exe` 用 `CredSSP + ClearTextPassword + ConnectToChildSession` 开真会话：同一块磁盘、同一套软件、同一批原位图标。浏览器里不再有任何 `<img>` 抓帧、假光标或缩放图层。
+- **分辨率＝主屏，窗口再缩放。** 子会话桌面固定拿到 `1920×1080`（主屏 bounds），窗口默认按工作区 92% 显示。图标坐标和主屏 1:1，不用事后重排；`full` 模式铺满工作区但不置顶，Alt+Tab 随时回主屏。
+- **面板重做。** 右下角一颗胶囊（绿点＝已连接），点开是白底圆角卡片：认证/窗口/子会话/分辨率四行状态，打开·关闭两个按钮，下面是画质档、性能优先级、窗口模式的性能块，一次「应用并重启宿主」生效。
+- **认证只问一次。** 登录框校验通过后写 `%TEMP%\vd\auth.json` 并把密码存进凭据管理器，之后 `open` 直接连；叉掉＝`authenticated:false`，DSH 侧会明确报「用户未认证」，再点重新弹窗。
+- **接口重写。** `index.js` 2432 行 → 约 480 行：`/status`、`/auth`、`/open`、`/close`、`/settings`，工具 `vd_status` / `vd_open` / `vd_close` / `vd_configure`。
+- **顺手修掉 BOM。** C# 用 `Encoding.UTF8` 写出的 `settings.json` / `auth.json` 带 BOM，`JSON.parse` 会直接抛错，现在读之前先剥掉。
+
 ## 0.2.9 (25% gate, a visible pointer, no flickering tray, click log)
 
 - **Gate 33% → 25%.** `areaGate` default is 0.25, so the small panel can be clicked once it covers a quarter of the screen instead of a third.
@@ -180,4 +428,12 @@ Reported on a machine where Windows Sandbox is **not** enabled: the panel still 
 - Standalone borderless fullscreen WinForms window, with an in-DSH fullscreen layer fallback.
 - Two UI-control model tools registered: `vd_desktop_open` (bumps `openRequest`; client polls `/status` and raises the panel) and `vd_desktop_status`. Neither injects input, so S4 does not gate them.
 - Mouse/keyboard injection tools are deferred; `aiEnabled` starts false and `/input` remains for human input under the S3 gate.
+
+
+
+
+
+
+
+
 

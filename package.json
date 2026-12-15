@@ -1,12 +1,13 @@
 {
   "name": "@manbaout-08/dsh-virtual-desktop",
-  "version": "0.2.9",
-  "description": "Isolated second desktop for DSH: a Windows Sandbox session with its own explorer, taskbar, Start menu and tray, streamed into the panel and driven by the guest agent. The user's own desktop, pointer and focus are never touched. The old hand-painted desktop-object layer is retired.",
+  "version": "0.5.22",
+  "description": "DSH 虚拟桌面：用 Windows 自身的子会话（ConnectToChildSession）开出第二个桌面——同一块磁盘、同一套已装软件、同一批原位图标、同一套用户配置。画面由 dsvd.exe 全速渲染，鼠标键盘直接进子会话，主桌面不受影响。",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
   "author": {
-    "name": "manbaout-08"
+    "name": "Jackson-118",
+    "url": "https://github.com/Jackson-118"
   },
   "repository": {
     "type": "git",
@@ -20,41 +21,33 @@
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
-    "desktop",
     "virtual-desktop",
-    "windows",
-    "screen-capture"
+    "child-session",
+    "windows"
   ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./guest-link.mjs": "./guest-link.mjs",
-    "./sandbox.ps1": "./sandbox.ps1",
-    "./agent/*": "./agent/*",
-    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "client.js",
-    "guest-link.mjs",
-    "sandbox.ps1",
-    "agent/*.ps1",
     "cordis.patch.yml",
-    "capture.ps1",
-    "input.ps1",
-    "fullscreen.ps1",
-    "virtualdesktop.ps1",
-    "enable-second-desktop.ps1",
+    "tools/dsvd.exe",
+    "tools/dsvd.cs",
+    "tools/dsh.ico",
+    "tools/guestkey.exe",
+    "tools/guestkey.cs",
+    "tools/credwpf.exe",
+    "tools/credwpf.cs",
+    "tools/layout.exe",
+    "tools/layout.cs",
     "locale/*.yml",
     "locale/*.json",
-    "screenshots.json",
-    "assets/*.png",
     "README.md",
     "CHANGELOG.md",
-    "design-second-desktop.md",
-    "LICENSE",
-    "scripts/verify-bundle.mjs"
+    "LICENSE"
   ],
   "engines": {
     "dsh": ">=0.2.0-rc.2 <0.3.0",
@@ -65,10 +58,6 @@
   },
   "devDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0"
-  },
-  "scripts": {
-    "verify": "node scripts/verify-bundle.mjs",
-    "prepublishOnly": "node scripts/verify-bundle.mjs"
   },
   "publishConfig": {
     "access": "public"
@@ -90,5 +79,23 @@
     }
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 

@@ -1,2371 +1,1240 @@
 /**
- * Host half of dsh-virtual-desktop.
+ * dsh-virtual-desktop · host half（精简版）
  *
- * Runs in the DSH node service process (not the Electron main process). It owns
- * three local things the render process cannot reach:
+ * 只做一件事：把「本机真子会话桌面」拉起来并管好。
  *
- *   - a loopback-only HTTP control plane on ctx.webServer
- *   - a PowerShell capture helper producing JPEG frames
- *   - PowerShell input / fullscreen helpers, with a single serial injection
- *     queue and a generation counter so Interrupt really cancels pending work
+ *   dsvd.exe   ← 宿主，用 CredSSP + ConnectToChildSession 开出真子会话窗口
+ *   credwpf.exe← 登录框，只在这台机器还没存过密码时弹一次
  *
- * Two UI-control model tools are registered: `vd_desktop_open` raises an
- * openRequest counter that the client polls, and `vd_desktop_status` reports
- * state. Neither injects input, so S4's aiEnabled switch does not apply.
- * Mouse/keyboard injection tools are deferred; `/input` remains for human
- * input from the panel and still follows S2 / S3.
+ * 之前那套「自绘图标层 / 沙盒 / 假屏幕 / 抓帧推流」全部删掉了：
+ * 那些东西画出来的不是用户的桌面，只会让人以为点不动。
  */
-import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { createGuestLink } from './guest-link.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const requireLocal = createRequire(import.meta.url)
-const buildVersion = requireLocal('./package.json').version
-
-/**
- * Capture helper diagnostics. Without this, a helper that refuses to start only
- * shows up as a placeholder in the panel with no reason attached, which is
- * exactly the situation that made "no picture" impossible to explain.
- */
-const LOG_PATH = join(tmpdir(), 'dsh-virtual-desktop.log')
-
-function logLine(message) {
-  try {
-    if (existsSync(LOG_PATH) && statSync(LOG_PATH).size > 200000) writeFileSync(LOG_PATH, '')
-    appendFileSync(LOG_PATH, new Date().toISOString() + ' ' + message + '\n')
-  } catch {}
-}
-
-/**
- * Prefer the absolute PowerShell path: an Electron child process does not
- * always inherit a PATH that contains System32\WindowsPowerShell\v1.0.
- */
-function resolvePsExecutable(requested) {
-  if (typeof requested === 'string' && requested.length > 0 && requested !== 'powershell.exe') return requested
-  const root = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-  const candidate = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  try {
-    if (existsSync(candidate)) return candidate
-  } catch {}
-  return requested ?? 'powershell.exe'
-}
-
-/* --------------------------------------------------------------- config */
-
-/**
- * A deployment-safe schema descriptor. The host is expected to provide a
- * Standard-Schema implementation for Cordis config; when no schema package is
- * resolvable (this source is shipped dependency-free), this equivalent
- * minimal descriptor keeps defaults inside the schema instead of hard-coded
- * in the implementation. Every deployment-varying value is a field here.
- */
-function field(type, defaultValue, min, max) {
-  return { type, default: defaultValue, min, max }
-}
-
-function objectSchema(fields) {
-  const names = Object.keys(fields)
-  const defaults = () => {
-    const out = {}
-    for (const key of names) out[key] = fields[key].default
-    return out
-  }
-  return {
-    type: 'object',
-    fields,
-    defaults,
-    '~standard': {
-      version: 1,
-      vendor: 'dsh-virtual-desktop',
-      validate(value) {
-        const input = value === undefined || value === null ? {} : value
-        if (typeof input !== 'object' || Array.isArray(input)) {
-          return { issues: [{ message: 'config must be an object' }] }
-        }
-        const out = {}
-        for (const key of names) {
-          const spec = fields[key]
-          const given = input[key] === undefined ? spec.default : input[key]
-          if (spec.type === 'number') {
-            if (typeof given !== 'number' || !Number.isFinite(given)) {
-              return { issues: [{ path: [key], message: 'must be a finite number' }] }
-            }
-            out[key] = Math.max(spec.min, Math.min(spec.max, given))
-          } else if (spec.type === 'boolean') {
-            if (typeof given !== 'boolean') return { issues: [{ path: [key], message: 'must be boolean' }] }
-            out[key] = given
-          } else if (spec.type === 'string') {
-            if (typeof given !== 'string') return { issues: [{ path: [key], message: 'must be a string' }] }
-            out[key] = given
-          }
-        }
-        return { value: out }
-      },
-    },
-  }
-}
-
-export const Config = objectSchema({
-  captureIntervalMs: field('number', 60, 16, 2000),
-  captureQuality: field('number', 85, 20, 100),
-  captureScale: field('number', 0.5, 0.25, 1),
-  captureMode: field('string', 'hybrid', 0, 0),
-  /* Retired with the hand-painted desktop. Empty = the local mirror only; the
-     real second desktop is the sandbox session, not a CreateDesktop object. */
-  desktopObjectName: field('string', '', 0, 0),
-  captureTimeoutMs: field('number', 5000, 500, 30000),
-  captureIdleMs: field('number', 30000, 5000, 600000),
-  inputCommandTimeoutMs: field('number', 5000, 500, 30000),
-  /* Sized for the real desktop-2 view: at 420x262 a 1920x1080 desktop shrinks to
-     a thumbnail you cannot aim at. 880x500 keeps text legible and still leaves
-     most of the screen for whatever the user is doing on desktop 1. */
-  panelWidth: field('number', 1120, 200, 2400),
-  panelHeight: field('number', 640, 140, 1600),
-  minPanelWidth: field('number', 240, 160, 1200),
-  minPanelHeight: field('number', 150, 100, 900),
-  maxPanelWidthRatio: field('number', 0.9, 0.3, 1),
-  maxPanelHeightRatio: field('number', 0.9, 0.3, 1),
-  panelRight: field('number', 20, 0, 400),
-  panelBottom: field('number', 104, 0, 400),
-  areaGate: field('number', 0.25, 0.05, 1),
-  statusIntervalMs: field('number', 1000, 250, 10000),
-  dotOffset: field('number', 18, 8, 48),
-  dotSize: field('number', 12, 6, 24),
-  dotRight: field('number', 96, 24, 400),
-  dotTop: field('number', 56, 0, 400),
-  maxBodyBytes: field('number', 65536, 1024, 1048576),
-  inputQueueMax: field('number', 32, 1, 256),
-  psExecutable: field('string', 'powershell.exe', 0, 0),
-  psExecutionPolicy: field('string', 'Bypass', 0, 0),
-  aiEnabled: field('boolean', false, 0, 0),
-  fullscreenEnabled: field('boolean', true, 0, 0),
-  loopbackOnly: field('boolean', true, 0, 0),
-  /* Second desktop: guest session (Windows Sandbox / VM) channel. */
-  guestEnabled: field('boolean', true, 0, 0),
-  /* Which desktop the panel shows.
-     'monitor' = a real extended display of THIS Windows session (Parsec VDD):
-                 same disk, same account, same shell, real taskbar. This is the
-                 "second screen of my own PC" the panel is supposed to be.
-     'sandbox' = an isolated Windows Sandbox session: a different OS image with
-                 mapped folders, which is NOT the user's own desktop. */
-  backend: field('string', 'monitor', 0, 0),
-  /* 720p is the sweet spot here: the capture is scaled on the CPU, so a 1080p
-     picture cost more than it showed. The height follows the display ratio. */
-  monitorWidth: field('number', 1280, 640, 3840),
-  monitorFps: field('number', 30, 5, 60),
-  /* A full 1080p picture at 82 looked soft once the viewer scaled it up to the
-     whole screen, so the real display is shipped at 90. Localhost has the
-     bandwidth; the encoder is still the bottleneck, not the socket. */
-  monitorQuality: field('number', 74, 10, 100),
-  monitorLaunchOnStart: field('boolean', true, 0, 0),
-  guestPort: field('number', 47650, 1024, 65535),
-  // The sandbox reaches the host through its NAT gateway, so 127.0.0.1 is not
-  // enough; binding all interfaces is required, and the channel only carries
-  // guest-session input, never host input.
-  guestBindAll: field('boolean', true, 0, 0),
-  guestMemoryMB: field('number', 3072, 512, 32768),
-  guestFps: field('number', 12, 1, 60),
-  /* JPEG quality for the guest picture. 55 was fine for a thumbnail and visibly
-     mushy once the panel fills a 1080p screen; 85 costs ~2x bytes on localhost. */
-  guestQuality: field('number', 85, 10, 100),
-  // 'run' launches a program inside the guest. Harmless in a sandbox, but the
-  // same agent can be pointed at the local desktop for debugging, so it is
-  // opt-in.
-  guestAllowExec: field('boolean', false, 0, 0),
-  // Only for debugging the channel on the local machine: when false (the
-  // default) an agent connecting from 127.0.0.1 is refused, so nothing the
-  // panel does can ever reach the desktop the user is working on.
-  guestAllowLocalDebug: field('boolean', false, 0, 0),
-  guestIdleMs: field('number', 20000, 2000, 600000),
-  /* Human input aimed at the *local mirror* (no second desktop attached) is off
-     by default. The mirror shows the user's own screen, so "clicking inside the
-     picture" means SendInput on their real pointer — the mouse then jumps across
-     the screen they are actually using. That is never what "second desktop" should
-     do, so it is opt-in for anyone who really wants remote control of this PC. */
-  localInputEnabled: field('boolean', false, 0, 0),
-})
-
-function resolveConfig(given) {
-  const result = Config['~standard'].validate(given)
-  if (result.issues !== undefined) {
-    throw new Error('dsh-virtual-desktop: invalid config: ' + result.issues.map((i) => i.message).join(', '))
-  }
-  return result.value
-}
-
-/* ------------------------------------------------------------ utilities */
-
-const isDesktop = () => /DeepSeek[ -]?Harness/i.test(process.execPath)
-
-function json(res, code, body) {
-  res.writeHead(code, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-  })
-  res.end(JSON.stringify(body))
-}
-
-function isLoopback(address) {
-  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
-}
-
-function readBody(req, maxBytes) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    let size = 0
-    let failed = false
-    req.on('data', (chunk) => {
-      if (failed) return
-      size += chunk.length
-      if (size > maxBytes) {
-        failed = true
-        reject(new Error('body-too-large'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => {
-      if (failed) return
-      const text = Buffer.concat(chunks).toString('utf8').trim()
-      if (text === '') {
-        resolve({})
-        return
-      }
-      try {
-        const value = JSON.parse(text)
-        resolve(value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
-      } catch {
-        reject(new Error('bad-request'))
-      }
-    })
-    req.on('error', (error) => {
-      if (!failed) {
-        failed = true
-        reject(error)
-      }
-    })
-  })
-}
-
-function disposeOne(resource) {
-  if (typeof resource === 'function') {
-    try { resource() } catch {}
-    return
-  }
-  if (resource !== null && typeof resource === 'object' && typeof resource.dispose === 'function') {
-    try { resource.dispose() } catch {}
-  }
-}
-
-function waitForExit(child, limitMs) {
-  if (child === null) return Promise.resolve()
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
-  return new Promise((resolve) => {
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      child.removeListener('exit', finish)
-      resolve()
-    }
-    const timer = setTimeout(finish, limitMs)
-    child.once('exit', finish)
-  })
-}
-
-function psArgs(script, extra) {
-  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(here, script), ...extra]
-}
-
-/* ------------------------------------------------------------------ apply */
 
 export const name = 'dsh-virtual-desktop'
 export const inject = ['webServer', 'tools']
 
-export function apply(ctx, rawConfig) {
-  const cfg = resolveConfig(rawConfig)
-
-  const session = {
-    uiState: 'floating',
-    prevState: 'floating',
-    openRequest: 0,
-    areaRatio: 0,
-    gateOpen: false,
-    aiEnabled: false,
-    controller: 'human',
-    seq: 0,
-    disposed: false,
-    interrupt: { reason: null, seq: 0, at: null },
-    capture: {
-      child: null, frame: null, seq: 0, at: 0, connected: false, error: null,
-      lastHit: 0, screen: { w: 0, h: 0, dpiScale: 1 }, waiters: [], buffer: '',
-      restarts: 0, restartTimer: null, streams: new Set(),
+export const Config = {
+  type: 'object',
+  fields: {},
+  defaults: () => ({}),
+  '~standard': {
+    version: 1,
+    vendor: 'dsh-virtual-desktop',
+    validate(value) {
+      return { value: value && typeof value === 'object' ? value : {} }
     },
-    fullscreen: { child: null, mode: null, error: null, ready: [], buffer: '' },
-    vd: { action: null, ok: null, error: null, at: 0 },
-    desk2: null,
-    inputChain: Promise.resolve(),
-    generation: 0,
-    activeInput: null,
+  },
+}
+
+const VD_DIR = join(tmpdir(), 'vd')
+const SUSPEND_FLAG = join(VD_DIR, 'suspended.flag')
+// f41/功能B：页面归属。「on=1」= 用户当前不在对话页（插件市场 / 插件 / 自动化任务页等）。
+// 宿主把它当作第四个隐藏源，与设置互斥叠加在同一条 park 路径上（§3.2）。
+const PAGE_FLAG = join(VD_DIR, 'page-away.flag')
+// f41/功能A：跨对话占用锁。内容 {conv, since, at}。放在插件服务端而不是前端 storage：
+// 服务端是每个 DSH 进程一份的全局单例，所有对话的前端都打到它，文件层天然共享
+// （DSH 渲染层的 sessionStorage 能否跨对话共享还没定论，见 §R1）。
+const OWNER_PATH = join(VD_DIR, 'owner.json')
+const PANEL_PATH = join(VD_DIR, 'settings-panel.json')
+const SETTINGS_PATH = join(VD_DIR, 'settings.json')
+const STATUS_PATH = join(VD_DIR, 'status.json')
+const AUTH_PATH = join(VD_DIR, 'auth.json')
+const LOG_PATH = join(VD_DIR, 'plugin.log')
+const HIDE_FLAG = join(VD_DIR, 'hidden.flag')
+const ARMED_FLAG = join(VD_DIR, 'dot-armed.flag')
+const SESSION_PATH = join(VD_DIR, 'dsh-session.json')
+const UI_PATH = join(VD_DIR, 'ui.json')
+const VIEW_PATH = join(VD_DIR, 'view.json')
+// f50/诊断：前端 __dvdDotDebug() 快照落盘文件（覆盖写，始终保留最新一帧）。
+// 纯诊断用途，宿主其它逻辑一律不读，不影响任何定位状态。
+const DIAG_PATH = join(VD_DIR, 'dot-diag.json')
+// f41/功能C：自动化命令队列（工具 → 宿主）。工具写 vd-cmd.json，宿主 Poll() 消费后
+// 删除它并回执 vd-result.json（按 seq 匹配）；截屏由宿主落盘 vd-cap.jpg。
+// 选文件队列而不是直接调宿主：宿主是另一个进程、另一个会话，且已有「文件总线」先例。
+const CMD_PATH = join(VD_DIR, 'vd-cmd.json')
+const RESULT_PATH = join(VD_DIR, 'vd-result.json')
+const CAP_PATH = join(VD_DIR, 'vd-cap.jpg')
+const DSVD = join(here, 'tools', 'dsvd.exe')
+const CREDWPF = join(here, 'tools', 'credwpf.exe')
+
+const DEFAULT_SETTINGS = {
+  width: 0,          // 0 = 跟随屏幕工作区
+  height: 0,
+  quality: 'high',   // high | balanced | smooth
+  priority: 'aboveNormal',
+  smartSizing: 1,
+  windowMode: 'window', // window | full
+}
+
+/* --------------------------------------------------------------- 小工具 */
+
+function ensureDir() {
+  try { mkdirSync(VD_DIR, { recursive: true }) } catch {}
+}
+
+function log(message) {
+  ensureDir()
+  try {
+    if (existsSync(LOG_PATH) && statSync(LOG_PATH).size > 300000) writeFileSync(LOG_PATH, '')
+    writeFileSync(LOG_PATH, new Date().toISOString() + ' ' + message + '\n', { flag: 'a' })
+  } catch {}
+}
+
+/**
+ * f55（用户 bug：退出 DSH 再进 DSH，虚拟桌面里上一轮打开的应用还开着）：
+ * stopHost() / resetForDshSession() 用 taskkill /F 强杀宿主，宿主来不及走
+ * FormClosing / OwnerExitWatchdog 的 KILLAPPS 出口，子会话里 AI 打开的应用就留下来了。
+ * 这里在杀进程前经 guestkey 的 dsvd_input 命名管道同步写一行 KILLAPPS。
+ * 用 cmd 的重定向而不是 net.connect：这两个调用点都是同步函数，不能 await。
+ * 不读回执（guestkey 那侧几百毫秒内完成），失败静默 —— 宿主侧 DSH-gone 出口是第二道保险。
+ */
+function killChildAppsSync() {
+  try {
+    // 注意：KILLAPPS 后面不能有空格（guestkey 只 TrimEnd('\r')，精确比较 token）。
+    execFileSync('cmd.exe', ['/c', 'echo KILLAPPS>\\\\.\\pipe\\dsvd_input'],
+      { stdio: 'ignore', windowsHide: true, timeout: 1500 })
+    // 给 guestkey 时间结束应用（同步等待 ~450ms；退出路径可接受）
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450)
+    log('child apps cleanup sent before host stop')
+  } catch (e) {
+    log('child apps cleanup skipped: ' + String(e && e.message ? e.message : e))
   }
+}
 
-  /* ------------------------------------------------ second desktop channel */
+function readJson(path, fallback) {
+  try {
+    // C# 那边用 Encoding.UTF8 写文件会带 BOM，JSON.parse 会直接抛错，先剥掉
+    const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '')
+    return JSON.parse(text)
+  } catch { return fallback }
+}
 
-  const GUEST_BOUNDARY = 'dshvdg'
+function writeJson(path, value) {
+  ensureDir()
+  writeFileSync(path, JSON.stringify(value), 'utf8')
+}
 
-  // When a guest session is attached its frames replace the local mirror in
-  // /stream and /frame, so the client keeps one image source and needs no
-  // knowledge of which backend produced the pixels.
-  /* The extended display of this very Windows session. `vdd` is the process
-     that plugs it in (Parsec VDD, pinged to keep it alive), `agent` the process
-     that streams it back and injects input. Both are optional: with backend
-     'sandbox' they stay null and the sandbox session takes over. */
-  const monitor = session.monitor = {
-    vdd: null,
-    agent: null,
-    icons: null,
-    ready: false,
-    error: null,
-    logFile: join(tmpdir(), 'dsh-vd-monitor.log'),
-    timer: null,
-    retry: null,
-    restarts: 0,
+function readView() {
+  const raw = readJson(VIEW_PATH, null)
+  return raw?.mode === 'big' ? 'big' : 'mini'
+}
+
+function writeView(mode) {
+  writeJson(VIEW_PATH, { mode: mode === 'big' ? 'big' : 'mini' })
+}
+
+function dotArmed() {
+  return existsSync(ARMED_FLAG)
+}
+
+/** f41/功能B：宿主此刻是否因为「不在对话页」而应该把小屏 park 到屏外。 */
+function pageAwayNow() {
+  try { return existsSync(PAGE_FLAG) } catch { return false }
+}
+
+/* ------------------------------------------------ f41/功能A：占用锁 */
+
+/** 归一化会话标识：只留安全字符，长度截断；空 → 空串（= 调用方没有会话上下文）。 */
+function normConv(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  return text.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64)
+}
+
+/** 读占用锁。文件缺失/损坏 → null。 */
+function readOwner() {
+  const raw = readJson(OWNER_PATH, null)
+  if (!raw || typeof raw !== 'object') return null
+  const conv = normConv(raw.conv)
+  if (!conv) return null
+  return { conv, since: String(raw.since ?? ''), at: Number(raw.at ?? 0) }
+}
+
+/**
+ * 锁是否还在生效。判定必须带「宿主还活着」：
+ * 宿主崩了/被外力杀掉之后，锁必须自动失效，否则那台桌面永远打不开（死锁）。
+ * 注意 DSH 重启是另一条路（resetForDshSession 直接删 owner.json，语义更彻底）。
+ *
+ * f41（P3-2）：留 60s 宽限窗。claimOwner 之后到 spawnHost 连上之间有一段真空期
+ * （进程在起、status.json 还没写），此时 dsvdAlive() 可能是 false，别的对话就会把
+ * 刚写下的锁判成"过期"并抢走 —— 所以「锁龄 < 60s」一律仍算有效。
+ * 反过来"宿主崩溃锁自动作废"不能改坏：崩溃时锁龄必然很快超过 60s（claimOwner 只在
+ * /open 时写一次，不会续期），到点仍然自动失效，死锁兜底依旧成立。
+ */
+const OWNER_SNAPSHOT_GRACE_MS = 60000
+
+function ownerActive(owner) {
+  if (!owner) return false
+  if (dsvdAlive()) return true
+  const at = Number(owner.at ?? 0)
+  if (!Number.isFinite(at) || at <= 0) return false
+  const age = Date.now() - at
+  return age >= 0 && age < OWNER_SNAPSHOT_GRACE_MS
+}
+
+/** 认主：写入/覆盖占用锁（同一对话重复 /open 时也走这里，幂等续期）。 */
+function claimOwner(conv) {
+  ensureDir()
+  const previous = readOwner()
+  const same = previous && previous.conv === conv
+  const since = same && previous.since ? previous.since : new Date().toISOString()
+  writeJson(OWNER_PATH, { conv, since, at: Date.now() })
+  log('owner claimed conv=' + conv + (same ? ' (renew)' : previous ? ' (from ' + previous.conv + ')' : ' (new)'))
+  return readOwner()
+}
+
+/** 释放占用锁。只有 /close、vd_close、DSH 重启三条路会调它（不做超时自动释放）。 */
+function releaseOwner(reason) {
+  const previous = readOwner()
+  try { rmSync(OWNER_PATH, { force: true }) } catch {}
+  if (previous) log('owner released conv=' + previous.conv + ' by ' + reason)
+  return previous
+}
+
+/** 占用判定的唯一出口：前端 /status、/open 拒绝链都吃这一份结论，避免两处判据漂移。 */
+function ownership(convId) {
+  const owner = readOwner()
+  const active = ownerActive(owner)
+  const conv = normConv(convId)
+  return {
+    occupied: active,
+    ownerConvId: active ? owner.conv : '',
+    // ownedByMe 只在调用方报了 conv 时才有意义（工具/旧客户端不报 → 恒 false）
+    ownedByMe: active && conv !== '' && owner.conv === conv,
+    ownerSince: active ? owner.since : '',
   }
+}
 
-  const guest = createGuestLink({
-    port: cfg.guestPort,
-    bindAll: cfg.guestBindAll,
-    pluginDir: here,
-    sandboxScript: join(here, 'sandbox.ps1'),
-    psExecutable: resolvePsExecutable(cfg.psExecutable),
-    memoryMB: cfg.guestMemoryMB,
-    fps: cfg.guestFps,
-    quality: cfg.guestQuality,
-    commandTimeoutMs: cfg.inputCommandTimeoutMs,
-    log: logLine,
-    boundary: GUEST_BOUNDARY,
-    /* The monitor backend dials in from 127.0.0.1 on purpose: it is this PC's
-       own second display, not a foreign session. */
-    allowLoopback: cfg.backend === 'monitor' ? true : cfg.guestAllowLocalDebug,
-    allowRemote: cfg.backend !== 'monitor',
-    /* Accept a guest connection only while a second desktop is actually
-       expected. Without this, any process on this PC can dial in — and the panel
-       would then present the user's own desktop as the "second desktop". */
-    guestExpected: () => (cfg.backend === 'monitor' ? monitor.vdd !== null : guest.state.sandboxRunning === true),
-  })
-  session.guest = guest
+function armDot() {
+  ensureDir()
+  try { writeFileSync(ARMED_FLAG, '1') } catch {}
+}
 
-  /* ------------------------------------------- second-monitor backend */
+function disarmDot() {
+  try { rmSync(ARMED_FLAG, { force: true }) } catch {}
+}
 
-  function monitorLog(line) {
-    try {
-      if (existsSync(monitor.logFile) && statSync(monitor.logFile).size > 200000) writeFileSync(monitor.logFile, '')
-    } catch {}
-    try { appendFileSync(monitor.logFile, new Date().toISOString() + ' ' + line + '\n') } catch {}
+function readUi() {
+  return readJson(UI_PATH, null)
+}
+
+// 写小屏/大窗的几何：rect 是窗口左上角，area 是允许活动范围，reset=1 才把窗口挪过去
+// f40: f36-f38a 的 diag/diagFull 诊断透传与粘性保留整体移除——client.js 已不再上报（f39 删 diagFull、
+// f40 删 diag），宿主 CheckUi 也从不读取这两个字段，属于死代码；ui.json 只保留宿主实际消费的几何键。
+function writeUi({ mode, rect, area, reset }) {
+  const cur = readUi() ?? {}
+  const view = mode === 'big' || mode === 'mini' ? mode : (cur.mode ?? readView())
+  const next = {
+    mode: view,
+    ax: Number(area?.x ?? cur.ax ?? 0),
+    ay: Number(area?.y ?? cur.ay ?? 0),
+    aw: Number(area?.w ?? cur.aw ?? 0),
+    ah: Number(area?.h ?? cur.ah ?? 0),
+    reset: reset ? 1 : 0,
+    at: Date.now()
   }
+  // 只收到 area（比如每秒的 syncArea）时不要把 rect 编造成 0,0,448×252；
+  // 没有 rect 就交给宿主按 area 右下角自己摆。
+  if (rect || cur.x !== undefined) {
+    next.x = Number(rect?.x ?? cur.x ?? 0)
+    next.y = Number(rect?.y ?? cur.y ?? 0)
+    next.w = Number(rect?.w ?? cur.w ?? 320)
+    next.h = Number(rect?.h ?? cur.h ?? 180)
+  }
+  writeJson(UI_PATH, next)
+  return next
+}
 
-  function killStaleMonitorHelpers() {
-    // The virtual monitor is now INTENDED TO PERSIST across DSH restarts:
-    // unplugging/replugging it is what makes the whole screen rescale on every
-    // DSH launch (handoff doc §1.9). Never taskkill vddhost.exe here.
-    // Only the per-session agent and icon layer are stale-prone — kill those,
-    // they are cheap to respawn and must be "one agent, one icon layer".
-    for (const image of ['local-agent.exe', 'deskicons.exe']) {
-      try { spawnSync('taskkill', ['/F', '/IM', image], { windowsHide: true, stdio: 'ignore' }) } catch {}
+function readSettings() {
+  const raw = readJson(SETTINGS_PATH, null)
+  return { ...DEFAULT_SETTINGS, ...(raw && typeof raw === 'object' ? raw : {}) }
+}
+
+function saveSettings(patch) {
+  const next = { ...readSettings() }
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (patch[key] === undefined || patch[key] === null) continue
+    if (key === 'quality' && !['high', 'balanced', 'smooth'].includes(patch[key])) continue
+    if (key === 'priority' && !['high', 'aboveNormal', 'normal', 'belowNormal'].includes(patch[key])) continue
+    if (key === 'windowMode' && !['window', 'full'].includes(patch[key])) continue
+    if (key === 'width' || key === 'height') {
+      const n = Number(patch[key])
+      if (Number.isFinite(n)) next[key] = Math.max(0, Math.min(5120, Math.round(n)))
+      continue
     }
+    if (key === 'smartSizing') { next[key] = patch[key] ? 1 : 0; continue }
+    next[key] = patch[key]
   }
+  writeJson(SETTINGS_PATH, next)
+  return next
+}
 
-  /* Windows only paints desktop icons on the primary monitor, so the virtual
-     screen came up as a bare wallpaper. This layer draws the real Desktop items
-     on it (double-click runs them). It is a normal window pushed to the bottom
-     of the z-order, so real windows still sit above it. */
-  function spawnIconLayer() {
-    if (session.disposed || cfg.backend !== 'monitor') return
-    if (monitor.icons !== null) return
-    const exe = join(here, 'tools', 'vdd', 'deskicons.exe')
-    if (!existsSync(exe)) return
-    try {
-      const child = spawn(exe, [], { windowsHide: true, stdio: 'ignore' })
-      monitor.icons = child
-      monitorLog('icons spawned pid=' + child.pid)
-      child.on('exit', (code) => {
-        if (monitor.icons !== child) return
-        monitor.icons = null
-        monitorLog('icons exit code=' + code)
-      })
-    } catch (error) {
-      monitorLog('icons spawn failed: ' + String(error?.message ?? error))
-    }
+/* ------------------------------------- f41/功能C：自动化命令通道 */
+
+// 一条命令 = 一次「写 cmd.json → 等 result.json（seq 匹配）」。宿主每 200ms 消费一次，
+// 单轮往返 ~200~400ms；4s 是给首次唤醒/管道重连留的余量。
+const CMD_TIMEOUT_MS = 4000
+
+// seq 必须单调递增且跨 DSH 重启不重复：Date.now()*1000 + 进程内计数（宿主用 long 解析）。
+// 宿主侧 `seq <= lastCmdSeq` 直接忽略，是幂等/防重放的唯一依据。
+let cmdCounter = 0
+let cmdChain = Promise.resolve()
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function nextSeq() {
+  cmdCounter = (cmdCounter + 1) % 1000
+  return Date.now() * 1000 + cmdCounter
+}
+
+/**
+ * 串行闸门：同一时刻只允许一条自动化命令在飞。
+ * 宿主消费后会删除 vd-cmd.json，两条命令并发写就会互相覆盖（后写的那条被删掉、
+ * 工具侧只能超时）。串行化把这类竞态从根上掐掉，代价是 AI 并发调用会排队。
+ */
+function serialize(task) {
+  const run = cmdChain.then(task, task)
+  cmdChain = run.then(() => undefined, () => undefined)
+  return run
+}
+
+/** 所有 vd_* 自动化工具的前置检查：宿主在跑、且真的连上了子会话。 */
+function automationReady() {
+  const status = readStatus()
+  if (!status.running) {
+    return { ok: false, text: '虚拟桌面没有在运行，先调用 vd_open 打开它。这是隔离的虚拟桌面子会话，不影响用户真实电脑。' }
   }
-
-  function spawnMonitorAgent() {
-    if (session.disposed || cfg.backend !== 'monitor') return
-    const exe = join(here, 'agent', 'local-agent.exe')
-    if (!existsSync(exe)) {
-      monitor.error = 'agent-missing'
-      monitorLog('local-agent.exe missing at ' + exe)
-      return
-    }
-    try {
-      const child = spawn(exe, [
-        '--port', String(cfg.guestPort),
-        '--width', String(cfg.monitorWidth),
-        '--fps', String(cfg.monitorFps),
-        '--quality', String(cfg.monitorQuality),
-      ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-      monitor.agent = child
-      monitor.error = null
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (d) => monitorLog('agent: ' + String(d).trim()))
-      child.stderr.setEncoding('utf8')
-      child.stderr.on('data', (d) => monitorLog('agent! ' + String(d).trim().slice(0, 400)))
-      child.on('exit', (code) => {
-        if (monitor.agent !== child) return
-        monitor.agent = null
-        monitor.ready = false
-        monitorLog('agent exit code=' + code)
-        if (!session.disposed) scheduleMonitorRetry(1000)
-      })
-      monitorLog('agent spawned pid=' + child.pid)
-    } catch (error) {
-      monitor.error = String(error?.message ?? error)
-      monitorLog('agent spawn failed: ' + monitor.error)
-      scheduleMonitorRetry(2000)
-    }
+  if (!status.connected) {
+    return { ok: false, text: '虚拟桌面窗口在运行，但还没连上子会话（未认证或正在连接）。先调用 vd_status 看状态，必要时 vd_open 并完成一次登录。' }
   }
+  return { ok: true }
+}
 
-  function scheduleMonitorRetry(delay) {
-    if (session.disposed || cfg.backend !== 'monitor') return
-    if (monitor.retry !== null) return
-    monitor.retry = setTimeout(() => {
-      monitor.retry = null
-      if (session.disposed) return
-      monitor.restarts += 1
-      // The display process is the floor: if it died, everything above it has to
-      // be rebuilt, agent included.
-      if (monitor.vdd === null) startMonitorBackend()
-      else spawnMonitorAgent()
-    }, delay)
-    if (typeof monitor.retry.unref === 'function') monitor.retry.unref()
+/** 把宿主的失败码翻成 AI 能直接照做的文案。
+ *  f47：guest-not-alive / timeout 的文案必须明确「禁止回退」—— 真机 14:15 的
+ *  事故是 vd_hotkey 连续失败后 AI 放弃 vd_* 工具、改用 DSH 自带 CUA 去点了
+ *  主桌面（下载目录被打开），隔离被绕过。文案要让模型只有一条路可走：等待并
+ *  重试同一个 vd_ 工具。 */
+function automationErrorText(out) {
+  const result = out?.result ?? {}
+  const code = String(result.error ?? out?.error ?? 'unknown')
+  if (code === 'guest-not-alive') {
+    return '虚拟桌面输入服务（guestkey）正在连接中，通常几秒内自动恢复（它每 3 秒与宿主握手一次）。请等待 3 秒后重试【同一个 vd_ 工具】。' +
+      '禁止改用任何其他屏幕/电脑操作工具（截图点击、CUA、鼠标键盘类工具等），也禁止在用户主桌面/真实电脑上执行任何点击或按键——那会破坏隔离、操作到用户真实电脑。'
   }
+  if (code === 'capture-failed') return '截屏失败：子会话画面当前还取不到（小屏尚未显示出画面，或窗口正在重建）。先点开虚拟桌面 / 切大窗让画面出来，再重试 vd_screen。'
+  if (code === 'timeout') return '宿主 4 秒内没有回执：虚拟桌面可能正忙或输入服务正在重连（工具内部已自动重试过）。请等待 3 秒后重试【同一个 vd_ 工具】。' +
+    '禁止回退到其他屏幕/电脑操作工具，也不要在主桌面执行任何操作——那会破坏隔离、操作到用户真实电脑。'
+  if (code === 'busy') return '宿主正在处理上一条自动化命令（一轮只发一批，双击等命令会分几轮完成）。等一拍再重试。'
+  if (code === 'cmd-write-failed') return '命令队列写入失败：' + String(out?.message ?? '磁盘不可写')
+  if (code.startsWith('unknown-key:')) return '无法识别的按键名：' + code.slice('unknown-key:'.length) + '。可用 ctrl/alt/shift/win/esc/tab/enter/space/f1~f24/a~z/0~9 等。'
+  if (code.startsWith('unknown-op')) return '宿主不认识这条命令（host 版本可能比插件旧）：请重新编译并部署 dsvd.exe。'
+  if (code === 'bad-x' || code === 'bad-y') return '坐标必须是数字（子会话桌面像素，用 vd_screen 返回的 width/height = 桌面分辨率）。'
+  if (code === 'empty-text') return 'vd_type 的 text 是空的。'
+  return '自动化命令失败：' + code
+}
 
-  function startMonitorBackend() {
-    if (session.disposed || cfg.backend !== 'monitor') return
-    if (monitor.vdd !== null) return
-    const vddExe = join(here, 'tools', 'vdd', 'vddhost.exe')
-    if (!existsSync(vddExe)) {
-      monitor.error = 'vdd-helper-missing'
-      monitorLog('vddhost.exe missing at ' + vddExe)
-      return
-    }
-    killStaleMonitorHelpers()
-    // The unplug is asynchronous; give Windows a beat before plugging the new
-    // display, otherwise both survive and the desktop lands on DISPLAY3.
-    setTimeout(() => {
-      if (session.disposed) return
-      // A previous DSH session may have left the persistent vddhost running.
-      // Its keepalive loop owns the existing virtual display; spawning another
-      // one would ADD a second monitor and trigger the rescale again. Adopt it
-      // instead of starting a new one.
-      try {
-        const probe = spawnSync('tasklist', ['/FI', 'IMAGENAME eq vddhost.exe', '/FO', 'CSV', '/NH'], {
-          encoding: 'utf8', windowsHide: true,
-        })
-        if (typeof probe.stdout === 'string' && /vddhost\.exe/i.test(probe.stdout)) {
-          monitorLog('vddhost already running; adopting persistent display')
-          monitor.restarted = true
-          monitor.timer = setTimeout(() => {
-            spawnMonitorAgent()
-            spawnIconLayer()
-          }, 2500)
-          return
-        }
-      } catch {}
-      try {
-        const child = spawn(vddExe, ['run', '1'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-        monitor.vdd = child
-        monitorLog('vdd spawned pid=' + child.pid)
-        child.stdout.setEncoding('utf8')
-        child.stdout.on('data', (d) => monitorLog('vdd: ' + String(d).trim()))
-        child.stderr.setEncoding('utf8')
-        child.stderr.on('data', (d) => monitorLog('vdd! ' + String(d).trim().slice(0, 400)))
-        child.on('exit', (code) => {
-          if (monitor.vdd !== child) return
-          monitor.vdd = null
-          monitor.ready = false
-          monitorLog('vdd exit code=' + code)
-          if (!session.disposed) scheduleMonitorRetry(1500)
-        })
-        // The monitor needs a moment to appear before an agent can find it.
-        monitor.timer = setTimeout(() => {
-          spawnMonitorAgent()
-          spawnIconLayer()
-        }, 2500)
-      } catch (error) {
-        monitor.error = String(error?.message ?? error)
-        monitorLog('vdd spawn failed: ' + monitor.error)
-        scheduleMonitorRetry(2000)
-      }
-    }, 900)
+/**
+ * 写命令 + 等回执（单次尝试）。调用方必须已在 serialize() 里。
+ * 返回 { ok, result } 或 { ok:false, error }；result 是宿主回执原文。
+ */
+async function sendCommandOnce(op, args = {}, limitMs = CMD_TIMEOUT_MS) {
+  ensureDir()
+  const seq = nextSeq()
+  // 先清旧回执：否则上一条的 result 会被误当成这一条的（seq 不匹配会继续等，
+  // 但清掉能让「宿主根本没跑」这种情况更快报超时，而不是读到陈旧成功）。
+  try { rmSync(RESULT_PATH, { force: true }) } catch {}
+  try {
+    // P3-8：宿主 200ms 一轮随时可能读这个文件，直接 writeFileSync 有半截读风险。
+    // 先写 .tmp 再原子 rename（与宿主写 vd-result.json 的做法对齐）。
+    const tmp = CMD_PATH + '.tmp'
+    writeFileSync(tmp, JSON.stringify({ seq, id: 'vd-' + seq, ts: Date.now(), op, ...args }), 'utf8')
+    renameSync(tmp, CMD_PATH)
+  } catch (error) {
+    return { ok: false, error: 'cmd-write-failed', message: String(error?.message ?? error) }
   }
-
-  function stopMonitorBackend() {
-    if (monitor.timer !== null) { clearTimeout(monitor.timer); monitor.timer = null }
-    if (monitor.retry !== null) { clearTimeout(monitor.retry); monitor.retry = null }
-    // Leave `vdd` (the virtual display) ALIVE on purpose: the handoff doc §1.9
-    // requires the monitor to persist, otherwise Windows replugs a display on
-    // every DSH start and the whole screen rescales. Only stop the per-session
-    // agent + icon layer; the keepalive child survives process exit.
-    for (const key of ['agent', 'icons']) {
-      const child = monitor[key]
-      monitor[key] = null
-      if (child !== null) { try { child.kill() } catch {} }
+  log('vd cmd op=' + op + ' seq=' + seq)
+  const started = Date.now()
+  while (Date.now() - started < limitMs) {
+    const result = readJson(RESULT_PATH, null)
+    if (result && Number(result.seq) === seq) {
+      log('vd result op=' + op + ' seq=' + seq + ' ok=' + (result.ok === true) + (result.error ? ' err=' + result.error : ''))
+      return { ok: result.ok === true, seq, result }
     }
-    // taskkill covers a spawn that lost its handle (agent/icons only; vddhost
-    // is deliberately excluded — see killStaleMonitorHelpers).
-    killStaleMonitorHelpers()
-    monitor.ready = false
+    await sleep(120)
   }
+  log('vd timeout op=' + op + ' seq=' + seq)
+  return { ok: false, error: 'timeout', seq }
+}
 
+/* f47: 管道瞬时失败的自动重试。
+ * guestkey 每 3 秒向宿主 PING 一次，管道瞬断（guest-not-alive / 宿主侧
+ * TimeoutException / 结果 4s 未回）通常在 1~3 秒内自愈 —— 与其把失败抛给 AI、
+ * 诱发它「回退主桌面操作」破坏隔离（真机 14:15 事故），不如在这里原样重发
+ * 同一条命令。最多重试 2 次、每次间隔 1.2s；只对两类瞬时错误重试，业务性
+ * 失败（bad-x / unknown-key / busy 等）照旧立刻返回。重试成功直接返回成功。
+ * 注意：每次重试用新 seq，宿主幂等（seq 单调）不受影响；调用方仍在同一个
+ * serialize() 闸门里，重试不会与别的命令交错。 */
+const CMD_RETRY_DELAYS_MS = [1200, 1200]
 
-  /* Loopback HTTP base for the native window. DSH binds an ephemeral port per run,
-     so it is read from the server at spawn time rather than hard-coded; the object
-     shape is logged once because guessing it silently yielded a window with no
-     picture, which costs far more debugging time than one extra log line. */
-  try { logLine('webServer keys: ' + Object.keys(ctx.webServer ?? {}).join(',')) } catch {}
+function cmdRetryable(out) {
+  const code = String(out?.result?.error ?? out?.error ?? '')
+  return code === 'guest-not-alive' || code === 'timeout'
+}
 
-  function apiBaseUrl() {
-    const ws = ctx.webServer
-    const guesses = [
-      () => ws?.listenedPort,
-      () => ws?.server?.address?.()?.port,
-      () => (typeof ws?.address === 'function' ? ws.address()?.port : undefined),
-      () => ws?.httpServer?.address?.()?.port,
-      () => ws?.port,
-    ]
-    for (const guess of guesses) {
-      let port
-      try { port = guess() } catch { continue }
-      if (typeof port === 'number' && port > 0) return 'http://127.0.0.1:' + port
+async function sendCommand(op, args = {}, limitMs = CMD_TIMEOUT_MS) {
+  let last = null
+  for (let attempt = 0; attempt <= CMD_RETRY_DELAYS_MS.length; attempt += 1) {
+    if (attempt > 0) {
+      const prevErr = String(last?.result?.error ?? last?.error ?? '?')
+      log('vd retry op=' + op + ' attempt=' + (attempt + 1) + '/' + (CMD_RETRY_DELAYS_MS.length + 1) +
+        ' after ' + CMD_RETRY_DELAYS_MS[attempt - 1] + 'ms (prev err=' + prevErr + ')')
+      await sleep(CMD_RETRY_DELAYS_MS[attempt - 1])
     }
+    const out = await sendCommandOnce(op, args, limitMs)
+    if (out.ok || !cmdRetryable(out)) return out
+    last = out
+  }
+  return last
+}
+
+/** 像素坐标校验：必须是有限数字（子会话分辨率下的绝对值）。 */
+function readCoord(value) {
+  const n = Number(value)
+  return Number.isFinite(n) ? Math.round(n) : null
+}
+
+function readAuth() {
+  const raw = readJson(AUTH_PATH, null)
+  if (!raw || typeof raw !== 'object') return { authenticated: false, reason: 'none' }
+  return {
+    authenticated: raw.authenticated === true,
+    user: typeof raw.user === 'string' ? raw.user : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    at: typeof raw.at === 'string' ? raw.at : '',
+  }
+}
+
+/* --------------------------------------------------------------- 宿主进程 */
+
+const state = {
+  proc: null,
+  startedAt: 0,
+  lastOpenError: '',
+  authProc: null,
+  authWaiters: [],
+}
+
+function dsvdAlive() {
+  if (state.proc && state.proc.exitCode === null) return true
+  // 也可能是重启 DSH 前就在跑的实例
+  const status = readJson(STATUS_PATH, null)
+  if (!status || !status.pid) return false
+  try { process.kill(status.pid, 0); return true } catch { return false }
+}
+
+/**
+ * 状态快照。convId 是调用方（某个对话的前端）的会话标识：只用于算 ownedByMe，
+ * 不传就是「没有会话上下文」（工具调用 / 旧客户端），此时 ownedByMe 恒 false。
+ */
+function readStatus(convId = '') {
+  const raw = readJson(STATUS_PATH, null)
+  const settings = readSettings()
+  const auth = readAuth()
+  const alive = dsvdAlive()
+  const connected = alive && raw?.connected === true
+  // 没在跑的时候不要拿上一次的 status.json 冒充现状
+  const live = alive ? raw : null
+  const own = ownership(convId)
+  return {
+    ok: true,
+    authenticated: auth.authenticated,
+    authReason: auth.reason,
+    authUser: auth.user,
+    running: alive,
+    connected,
+    // 用户是否在这个 DSH 会话里主动打开过虚拟桌面：没打开过就连圆点都不出现。
+    armed: dotArmed(),
+    // 窗口是否露在屏幕上：进程活着但被小圆点隐藏时是 false
+    visible: alive ? live?.visible !== false : false,
+    // f41/功能B：窗口是否因为「不在对话页」而被 park 到屏外。宿主 status.json 里
+    // 有权威值（200ms 一轮），文件存在与否是即时真相，两者取或以免前端慢一拍。
+    pageAway: alive ? (live?.pageAway === true || pageAwayNow()) : false,
+    // f41/功能C：宿主是否正在分轮投递一条自动化命令（轮询每条命令最多一批，双击分几轮）。
+    busy: alive ? live?.busy === true : false,
+    // f41/功能A：占用锁三件套。occupied=锁生效且宿主活着；ownedByMe=这把锁属于
+    // 本次请求的对话（前端据此把圆点染红或保持灰/绿）。服务端是唯一权威。
+    occupied: own.occupied,
+    ownerConvId: own.ownerConvId,
+    ownedByMe: own.ownedByMe,
+    ownerSince: own.ownerSince,
+    state: alive ? Number(live?.state ?? 0) : 0,
+    childSession: alive ? Number(live?.childSession ?? 0) : 0,
+    width: Number(live?.width ?? settings.width ?? 0),
+    height: Number(live?.height ?? settings.height ?? 0),
+    quality: live?.quality ?? settings.quality,
+    priority: live?.priority ?? settings.priority,
+    smartSizing: settings.smartSizing,
+    windowMode: settings.windowMode,
+    mode: alive ? (live?.mode === 'mini' ? 'mini' : 'big') : readView(),
+    rect: alive && live?.rect ? live.rect : null,
+    pid: alive ? Number(live?.pid ?? 0) : 0,
+    at: live?.at ?? '',
+    error: state.lastOpenError,
+  }
+}
+
+function spawnCred() {
+  if (state.authProc && state.authProc.exitCode === null) return state.authProc
+  if (!existsSync(CREDWPF)) {
+    log('credwpf.exe 缺失: ' + CREDWPF)
     return null
   }
+  // 需要开一次登录框时，先把旧状态置为未认证，避免读到上一次的成功
+  writeJson(AUTH_PATH, { authenticated: false, user: '', reason: 'pending', at: new Date().toISOString() })
+  const child = spawn(CREDWPF, [], { detached: false, stdio: 'ignore', windowsHide: false })
+  state.authProc = child
+  child.on('exit', () => {
+    state.authProc = null
+    const auth = readAuth()
+    for (const resolve of state.authWaiters.splice(0)) resolve(auth)
+  })
+  return child
+}
 
-  function guestIsLive() {
-    if (!cfg.guestEnabled) return false
-    const s = guest.state
-    if (!s.connected || !s.frame) return false
-    const fresh = Date.now() - s.frameAt
-    return fresh < Math.max(3000, cfg.guestIdleMs)
-  }
-
-  /* ----------------------------------------------------------- capture */
-
-  function resolveFrameWaiters() {
-    const waiters = session.capture.waiters.splice(0)
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timer)
-      waiter.resolve(session.capture.frame)
+/** 等用户输完密码；取消（叉掉窗口）立刻返回未认证。 */
+function waitForAuth(limitMs = 240000) {
+  if (readAuth().authenticated) return Promise.resolve(readAuth())
+  const child = spawnCred()
+  if (!child) return Promise.resolve({ authenticated: false, reason: 'login-window-missing' })
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const index = state.authWaiters.indexOf(done)
+      if (index >= 0) state.authWaiters.splice(index, 1)
+      resolve(readAuth())
+    }, limitMs)
+    function done(auth) {
+      clearTimeout(timer)
+      resolve(auth)
     }
+    state.authWaiters.push(done)
+  })
+}
+
+function spawnHost(options = {}) {
+  const hidden = options.hidden === true
+  if (dsvdAlive()) {
+    if (hidden) { try { writeFileSync(HIDE_FLAG, '1') } catch {} }
+    return { ok: true, already: true }
   }
-
-  function failFrameWaiters(reason) {
-    const waiters = session.capture.waiters.splice(0)
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timer)
-      waiter.reject(new Error(reason))
-    }
+  if (!existsSync(DSVD)) {
+    state.lastOpenError = 'dsvd.exe 缺失'
+    return { ok: false, error: state.lastOpenError }
   }
+  ensureDir()
+  try { rmSync(STATUS_PATH, { force: true }) } catch {}
+  try { rmSync(HIDE_FLAG, { force: true }) } catch {}
+  if (hidden) { try { writeFileSync(HIDE_FLAG, '1') } catch {} }
+  const settings = readSettings()
+  const args = []
+  if (settings.windowMode === 'full') args.push('--full')
+  if (hidden) args.push('--hidden')
+  const child = spawn(DSVD, args, { detached: true, stdio: 'ignore', windowsHide: false })
+  child.unref()
+  state.proc = child
+  state.startedAt = Date.now()
+  state.lastOpenError = ''
+  log('dsvd 启动 pid=' + child.pid + (hidden ? ' hidden' : ''))
+  return { ok: true, pid: child.pid }
+}
 
-  const STREAM_BOUNDARY = 'dshvd'
-
-  // Pushes the newest frame into every open MJPEG response. This lives at apply
-  // scope on purpose: the frame decoder runs inside startCapture(), so a
-  // definition nested in registerRoutes() is unreachable from there and every
-  // frame throws a ReferenceError (which the decoder's catch turns into
-  // "frame-decode-failed", leaving the stream silently empty).
-  function publishStreamFrame() {
-    const frame = session.capture.frame
-    if (frame === null) return
-    // An open stream is itself demand: without this the idle watchdog would
-    // kill the helper 30s into a perfectly healthy stream.
-    if (session.capture.streams.size > 0) session.capture.lastHit = Date.now()
-    const head = Buffer.from(
-      '--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n',
-      'ascii',
-    )
-    for (const res of session.capture.streams) {
-      try {
-        res.write(head)
-        res.write(frame)
-        res.write('\r\n')
-      } catch {
-        session.capture.streams.delete(res)
-      }
-    }
+function pidIsDsvd(pid) {
+  try {
+    const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true })
+    return /"dsvd\.exe"/i.test(out)
+  } catch {
+    return false
   }
+}
 
-  function startCapture() {
-    if (session.disposed || session.capture.child !== null) return
-    session.capture.error = null
-    try {
-      const psExe = resolvePsExecutable(cfg.psExecutable)
-      const captureArgs = psArgs('capture.ps1', [
-        '-IntervalMs', String(cfg.captureIntervalMs),
-        '-Quality', String(cfg.captureQuality),
-        '-Scale', String(cfg.captureScale),
-        '-Mode', String(cfg.captureMode),
-        // No desktop name: the local mirror is just a fallback picture now.
-        '-DesktopName', '',
-      ])
-      logLine('spawn capture: ' + psExe + ' ' + captureArgs.join(' '))
-      const child = spawn(psExe, captureArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-      session.capture.child = child
-      session.capture.buffer = ''
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => {
-        session.capture.buffer += chunk
-        let cut = session.capture.buffer.indexOf('\n')
-        while (cut >= 0) {
-          const line = session.capture.buffer.slice(0, cut).trim()
-          session.capture.buffer = session.capture.buffer.slice(cut + 1)
-          cut = session.capture.buffer.indexOf('\n')
-          if (line.startsWith('DATA:')) {
-            try {
-              session.capture.frame = Buffer.from(line.slice(5), 'base64')
-              if (session.capture.frame.length === 0) throw new Error('empty frame')
-              session.capture.seq += 1
-              session.capture.at = Date.now()
-              session.capture.connected = true
-              session.capture.error = null
-              session.capture.restarts = 0
-              resolveFrameWaiters()
-              publishStreamFrame()
-              if (session.capture.seq === 1) logLine('first frame bytes=' + session.capture.frame.length)
-            } catch {
-              session.capture.error = 'frame-decode-failed'
-            }
-          } else if (line.startsWith('SIZE:')) {
-            const parts = line.slice(5).split(' ')
-            if (parts.length >= 3) {
-              session.capture.screen = {
-                w: Number(parts[0]) || 0,
-                h: Number(parts[1]) || 0,
-                dpiScale: Number(parts[2]) || 1,
-              }
-            }
-          } else if (line.startsWith('ERR:')) {
-            session.capture.error = line.slice(4)
-            session.capture.connected = false
-            logLine('helper ERR: ' + session.capture.error)
-            failFrameWaiters(session.capture.error)
-          }
-        }
-      })
-      child.stderr.setEncoding('utf8')
-      child.stderr.on('data', (chunk) => {
-        const text = String(chunk).trim()
-        if (text.length > 0) logLine('helper stderr: ' + text.slice(0, 600))
-      })
-      const markOffline = () => {
-        if (session.capture.child !== child) return
-        session.capture.child = null
-        session.capture.connected = false
-        session.capture.error = session.capture.error ?? 'agent-offline'
-        logLine('capture offline: ' + session.capture.error)
-        failFrameWaiters('agent-offline')
-        restartCaptureSoon()
-      }
-      child.on('exit', (code) => {
-        logLine('capture exit code=' + code)
-        markOffline()
-      })
-      child.on('error', (error) => {
-        session.capture.error = String(error?.message ?? error)
-        logLine('capture spawn error: ' + session.capture.error)
-        markOffline()
-      })
-    } catch (error) {
-      session.capture.error = String(error?.message ?? error)
-      logLine('capture start failed: ' + session.capture.error)
-      restartCaptureSoon()
-    }
+function stopHost() {
+  const status = readJson(STATUS_PATH, null)
+  let pid = Number(status?.pid ?? 0)
+  // 重启过 DSH 的话 state.proc 是空的，只能靠 status.json；pid 可能已经被别的程序复用，先认进程名
+  if (!pid && state.proc?.pid) pid = Number(state.proc.pid)
+  if (!pid) return false
+  if (!pidIsDsvd(pid)) return false
+  // f55：先让子会话清理 AI 打开的应用，再强杀宿主（强杀不会触发宿主自己的 KILLAPPS）。
+  killChildAppsSync()
+  try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }) } catch {}
+  try { rmSync(HIDE_FLAG, { force: true }) } catch {}
+  // f41/功能B：宿主没了，page-away.flag 立刻变成陈旧状态。不清掉的话下次 /open
+  // （用户此刻必然在对话页点开）会让宿主从第一帧就按「离开页面」park，而前端的
+  // syncPage 去重键没变不会重报 —— 小屏就永远藏着。clear 掉 + refreshDot 的
+  // pid 变化强制重报（client.js）两道一起兜。
+  try { rmSync(PAGE_FLAG, { force: true }) } catch {}
+  // f41/功能C（P2）：宿主没了，命令队列/回执立刻是陈旧状态。不删的话下次 spawnHost
+  // 的新宿主（lastCmdSeq=0）会把上一条残留命令当新命令重放 —— 用户看到的是"没人点，
+  // 桌面自己动了一下"。命令文件由宿主消费后自删，这里兜的是"消费前就被杀掉"的情况。
+  try { rmSync(CMD_PATH, { force: true }) } catch {}
+  try { rmSync(RESULT_PATH, { force: true }) } catch {}
+  try { writeJson(STATUS_PATH, { connected: false, state: 0, text: 'closed', pid, at: new Date().toISOString() }) } catch {}
+  state.proc = null
+  return true
+}
+
+/**
+ * 每次 DSH 真正启动时，把上一次留下的 dsvd.exe 和所有状态清干净：
+ * 新进 DSH 应该是「虚拟桌面没开」、右上角也没有圆点。
+ * 用 process.pid 区分「DSH 新启动」和「同一进程里插件热重载」，
+ * 后者不能杀宿主，否则改一行前端就把用户的虚拟桌面干掉。
+ */
+function resetForDshSession() {
+  ensureDir()
+  const pid = Number(process.pid)
+  const previous = readJson(SESSION_PATH, null)
+  if (previous && Number(previous.pid) === pid) return false
+
+  const had = dsvdAlive()
+  let stopped = false
+  if (had) stopped = stopHost()   // stopHost 内部已先 KILLAPPS 再强杀
+  if (had && !stopped) killChildAppsSync()  // pid 读不到时的兜底：至少把子会话应用清掉
+  // status.json 可能缺失或是旧 pid；兜底把本插件的宿主进程清掉
+  try { execFileSync('taskkill', ['/IM', 'dsvd.exe', '/T', '/F'], { stdio: 'ignore', windowsHide: true }) } catch {}
+
+  // f41/功能B：PAGE_FLAG（页面归属）进清理列表 —— DSH 重启 = 所有隐藏源清零（§8 约定）。
+  // f41/功能A：OWNER_PATH（占用锁）同理 —— DSH 重启 = 全部解锁（设计 §3.1 释放时机 b）。
+  // f41/功能C（P2）：CMD_PATH/RESULT_PATH 也进清理列表 —— 新 DSH 会话 = 没人在等回执，
+  // 残留命令若被新宿主消费就是"凭空一次点击"（新宿主 lastCmdSeq 从 0 起，挡不住）。
+  for (const path of [HIDE_FLAG, SUSPEND_FLAG, PAGE_FLAG, OWNER_PATH, PANEL_PATH, ARMED_FLAG, UI_PATH, CMD_PATH, RESULT_PATH]) {
+    try { rmSync(path, { force: true }) } catch {}
   }
+  writeView('mini')
+  try {
+    writeJson(STATUS_PATH, { connected: false, state: 0, text: 'closed', pid: 0, visible: false, mode: 'mini', at: new Date().toISOString() })
+  } catch {}
+  writeJson(SESSION_PATH, { pid, at: new Date().toISOString() })
+  state.proc = null
+  log('new DSH session pid=' + pid + ' stopped=' + stopped + ' (virtual desktop reset to closed)')
+  return true
+}
 
-  // A capture helper can die for transient reasons (screen lock, DPI change,
-  // Electron restart). Retry with a capped backoff instead of leaving the panel
-  // stuck on the "unavailable" placeholder forever.
-  function restartCaptureSoon() {
-    if (session.disposed) return
-    if (session.capture.restartTimer !== null) return
-    const delay = Math.min(8000, 500 * 2 ** Math.min(4, session.capture.restarts))
-    session.capture.restarts += 1
-    session.capture.restartTimer = setTimeout(() => {
-      session.capture.restartTimer = null
-      if (session.disposed) return
-      startCapture()
-    }, delay)
-    if (typeof session.capture.restartTimer.unref === 'function') session.capture.restartTimer.unref()
+async function waitForConnected(limitMs = 45000, convId = '') {
+  const started = Date.now()
+  while (Date.now() - started < limitMs) {
+    const status = readStatus(convId)
+    if (status.connected) return status
+    if (!status.running) return status
+    await new Promise((r) => setTimeout(r, 400))
   }
+  return readStatus(convId)
+}
 
-  function stopCapture() {
-    if (session.capture.restartTimer !== null) {
-      clearTimeout(session.capture.restartTimer)
-      session.capture.restartTimer = null
-    }
-    for (const res of session.capture.streams) {
-      try { res.end() } catch {}
-    }
-    session.capture.streams.clear()
-    const child = session.capture.child
-    session.capture.child = null
-    session.capture.connected = false
-    session.capture.frame = null
-    failFrameWaiters('agent-offline')
-    if (child === null) return Promise.resolve()
-    try { child.kill() } catch {}
-    return waitForExit(child, cfg.inputCommandTimeoutMs)
-  }
+/* ------------------------------------------------------------------ 路由 */
 
-  /**
-   * Real virtual-desktop switching. The helper only uses the shell's own
-   * shortcuts plus the DOCUMENTED IVirtualDesktopManager COM interface, and it
-   * verifies every switch before reporting success — a failed switch is an
-   * error, never a pretence.
-   */
-  function runVd(action) {
-    return new Promise((resolve) => {
-      const args = psArgs('virtualdesktop.ps1', ['-Action', action])
-      logLine('spawn vd: ' + action)
-      let child
-      try {
-        child = spawn(resolvePsExecutable(cfg.psExecutable), args, {
-          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      } catch (error) {
-        session.vd = { action, ok: false, error: String(error?.message ?? error), at: Date.now() }
-        return resolve({ ok: false, error: String(error?.message ?? error) })
-      }
-      let buffer = ''
-      const timer = setTimeout(() => {
-        try { child.kill() } catch {}
-      }, 30000)
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => {
-        buffer += chunk
-        // Helper diagnostics (ERR: lines) must reach the log: a silent crash
-        // surfaced only as "vd-failed" and could not be debugged at all.
-        for (const raw of String(chunk).split('\n')) {
-          const line = raw.trim()
-          if (line.startsWith('ERR:')) logLine('vd helper error: ' + line.slice(4))
-        }
-      })
-      child.stderr.setEncoding('utf8')
-      child.stderr.on('data', (chunk) => {
-        const text = String(chunk).trim()
-        if (text.length > 0) logLine('vd stderr: ' + text.slice(0, 300))
-      })
-      child.on('error', (error) => {
-        clearTimeout(timer)
-        const message = String(error?.message ?? error)
-        session.vd = { action, ok: false, error: message, at: Date.now() }
-        resolve({ ok: false, error: message })
-      })
-      child.on('exit', (code) => {
-        clearTimeout(timer)
-        const line = buffer.split('\n').map((s) => s.trim()).find((s) => s.startsWith('JSON:'))
-        let parsed = null
-        if (line !== undefined) {
-          try { parsed = JSON.parse(line.slice(5)) } catch {}
-        }
-        const result = parsed ?? { ok: false, error: code === 0 ? 'no-json' : 'vd-failed' }
-        session.vd = {
-          action,
-          ok: result.ok === true,
-          error: result.ok === true ? null : String(result.error ?? 'vd-failed'),
-          at: Date.now(),
-        }
-        logLine('vd ' + action + ' -> ' + JSON.stringify(result))
-        resolve(result)
-      })
+function json(res, code, body) {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify(body))
+}
+
+function isLoopback(address) {
+  if (!address) return true
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+}
+
+function readBody(req, maxBytes = 65536) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > maxBytes) { reject(new Error('body too large')); req.destroy(); return }
+      chunks.push(chunk)
     })
-  }
-
-  function waitForFrame() {
-    if (session.capture.frame !== null && Date.now() - session.capture.at < cfg.captureTimeoutMs * 2) {
-      return Promise.resolve(session.capture.frame)
-    }
-    return new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, timer: 0 }
-      waiter.timer = setTimeout(() => {
-        const index = session.capture.waiters.indexOf(waiter)
-        if (index >= 0) session.capture.waiters.splice(index, 1)
-        reject(new Error(session.capture.error ?? 'capture-timeout'))
-      }, cfg.captureTimeoutMs)
-      session.capture.waiters.push(waiter)
-      startCapture()
+    req.on('end', () => {
+      if (chunks.length === 0) { resolve({}); return }
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(new Error('bad-json')) }
     })
-  }
+    req.on('error', reject)
+  })
+}
 
-  /* -------------------------------------------------------- fullscreen */
-
-  function resolveFullscreenReady(value) {
-    const ready = session.fullscreen.ready.splice(0)
-    for (const item of ready) {
-      clearTimeout(item.timer)
-      item.resolve(value)
-    }
-  }
-
-  function startFullscreen() {
-    if (session.disposed) return Promise.resolve({ mode: null, error: 'disposed' })
-    if (session.fullscreen.child !== null && session.fullscreen.mode === 'window') {
-      return Promise.resolve({ mode: 'window' })
-    }
-    if (!cfg.fullscreenEnabled) return Promise.resolve({ mode: null, error: 'disabled' })
-    /* Fullscreen shows whatever the panel is currently receiving. While the
-       picture is the local mirror, a big window that captures the host screen
-       captures *itself*, so the view nests infinitely — the "Droste" effect the
-       user reported. A real second desktop is fine: its frames are composed from
-       that desktop's own windows, so the viewer never appears in its own feed. */
-    const onSecondDesktop = guestIsLive() || desk2Surface().active === true
-    if (!onSecondDesktop) {
-      logLine('fullscreen refused: local mirror only (would self-capture)')
-      return Promise.resolve({ mode: null, error: 'no-second-desktop' })
-    }
-    const apiBase = apiBaseUrl()
-    if (apiBase === null) {
-      // Without the loopback base the window has nothing to pull frames from.
-      // Reporting it beats spawning a window that shows a permanent "no picture".
-      logLine('fullscreen refused: loopback api port not detected')
-      return Promise.resolve({ mode: null, error: 'no-api-port' })
-    }
-    try {
-      const child = spawn(resolvePsExecutable(cfg.psExecutable), psArgs('fullscreen.ps1', [
-        '-ApiBase', apiBase + '/dsh-virtual-desktop',
-        '-IntervalMs', String(Math.max(33, Math.floor(cfg.captureIntervalMs / 2))),
-      ]), { windowsHide: false, stdio: ['pipe', 'pipe', 'pipe'] })
-      logLine('spawn fullscreen (titled window) ' + apiBase)
-      session.fullscreen.child = child
-      session.fullscreen.error = null
-      session.fullscreen.buffer = ''
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => {
-        session.fullscreen.buffer += chunk
-        let cut = session.fullscreen.buffer.indexOf('\n')
-        while (cut >= 0) {
-          const line = session.fullscreen.buffer.slice(0, cut).trim()
-          session.fullscreen.buffer = session.fullscreen.buffer.slice(cut + 1)
-          cut = session.fullscreen.buffer.indexOf('\n')
-          if (line === 'READY') {
-            session.fullscreen.mode = 'window'
-            resolveFullscreenReady({ mode: 'window' })
-          } else if (line === 'CLOSED') {
-            session.fullscreen.mode = null
-            session.fullscreen.child = null
-            resolveFullscreenReady({ mode: null, error: 'closed' })
-          } else if (line.startsWith('ERR:')) {
-            session.fullscreen.error = line.slice(4)
-            session.fullscreen.mode = null
-            resolveFullscreenReady({ mode: null, error: session.fullscreen.error })
-          }
-        }
-      })
-      child.stderr.resume()
-      child.on('exit', () => {
-        if (session.fullscreen.child !== child) return
-        session.fullscreen.child = null
-        session.fullscreen.mode = null
-        resolveFullscreenReady({ mode: null, error: session.fullscreen.error ?? 'closed' })
-      })
-      child.on('error', (error) => {
-        session.fullscreen.error = String(error?.message ?? error)
-        resolveFullscreenReady({ mode: null, error: session.fullscreen.error })
-      })
-      return new Promise((resolve) => {
-        const item = { resolve, timer: 0 }
-        item.timer = setTimeout(() => {
-          const index = session.fullscreen.ready.indexOf(item)
-          if (index >= 0) session.fullscreen.ready.splice(index, 1)
-          resolve({ mode: null, error: 'fullscreen-timeout' })
-          try { child.kill() } catch {}
-        }, cfg.inputCommandTimeoutMs)
-        session.fullscreen.ready.push(item)
-      })
-    } catch (error) {
-      return Promise.resolve({ mode: null, error: String(error?.message ?? error) })
-    }
-  }
-
-  function stopFullscreen() {
-    const child = session.fullscreen.child
-    session.fullscreen.child = null
-    session.fullscreen.mode = null
-    resolveFullscreenReady({ mode: null })
-    if (child === null) return Promise.resolve()
-    try { child.kill() } catch {}
-    return waitForExit(child, cfg.inputCommandTimeoutMs)
-  }
-
-  /* ------------------------------------------------------------- input */
-
-  function interrupt(reason, seq) {
-    session.generation += 1
-    session.controller = 'human'
-    session.interrupt = { reason, seq: typeof seq === 'number' ? seq : session.seq, at: new Date().toISOString() }
-    const child = session.activeInput
-    session.activeInput = null
-    if (child !== null) {
-      try { child.kill() } catch {}
-    }
-  }
-
-  function runInput(args, generation) {
-    return new Promise((resolve) => {
-      let child = null
-      let settled = false
-      let output = ''
-      const finish = (value) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        session.activeInput = null
-        resolve(value)
-      }
-      const timer = setTimeout(() => {
-        if (child !== null) {
-          try { child.kill() } catch {}
-        }
-        finish({ ok: false, error: 'input-timeout' })
-      }, cfg.inputCommandTimeoutMs)
-      try {
-        child = spawn(resolvePsExecutable(cfg.psExecutable), psArgs('input.ps1', args), {
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
-        session.activeInput = child
-        child.stdout.setEncoding('utf8')
-        child.stdout.on('data', (chunk) => { output += chunk })
-        child.stderr.resume()
-        child.on('error', (error) => finish({ ok: false, error: String(error?.message ?? error) }))
-        child.on('exit', (code) => {
-          if (generation !== session.generation) {
-            finish({ ok: false, error: 'interrupted' })
-            return
-          }
-          if (code !== 0) {
-            finish({ ok: false, error: 'input-helper-failed' })
-            return
-          }
-          try {
-            const at = output.trim().split('\n').filter((line) => line.startsWith('{')).pop()
-            const parsed = at === undefined ? null : JSON.parse(at)
-            finish(parsed !== null && parsed.ok === true ? { ok: true } : { ok: false, error: parsed?.error ?? 'input-helper-failed' })
-          } catch {
-            finish({ ok: false, error: 'input-helper-format' })
-          }
-        })
-      } catch (error) {
-        finish({ ok: false, error: String(error?.message ?? error) })
-      }
-    })
-  }
-
-  function enqueueInput(args) {
-    const generation = session.generation
-    const ticket = { generation, args }
-    session.inputChain = session.inputChain.then(async () => {
-      if (generation !== session.generation || session.disposed) {
-        return { ok: false, error: 'interrupted' }
-      }
-      const outcome = await runInput(ticket.args, generation)
-      if (generation !== session.generation) return { ok: false, error: 'interrupted' }
-      return outcome
-    })
-    return session.inputChain
-  }
-
-  function inputArgs(body) {
-    const type = body.type
-    const args = ['-Mode', type]
-    const number = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '0')
-    if (type === 'move' || type === 'click' || type === 'scroll') {
-      args.push('-X', number(body.x), '-Y', number(body.y))
-    }
-    if (type === 'click') {
-      args.push('-Button', ['left', 'right', 'middle'].includes(body.button) ? body.button : 'left')
-      args.push('-Clicks', String(Math.max(1, Math.min(5, Math.floor(Number(body.clicks) || 1)))))
-    }
-    if (type === 'scroll') {
-      args.push('-DeltaX', number(body.deltaX), '-DeltaY', number(body.deltaY))
-    }
-    if (type === 'key') {
-      const keys = Array.isArray(body.keys) ? body.keys.filter((key) => typeof key === 'string').slice(0, 8) : []
-      args.push('-Keys', keys.join(','))
-    }
-    return args
-  }
-
-  // Same client request, expressed in the guest protocol. Coordinates are already
-  // normalized 0..1 by the client, which is exactly what the agent expects, so no
-  // screen metrics are needed here.
-  function guestArgs(body) {
-    const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
-    switch (body.type) {
-      /* Posted mouse messages: the target window is hit-tested on the other
-         screen and receives WM_*BUTTON* directly. This is the only path that
-         leaves the user's own pointer alone, which is what "my mouse and the
-         agent's mouse are two different mice" requires. */
-      case 'post':
-        return {
-          cmd: 'post',
-          action: ['click', 'rclick', 'dblclick', 'down', 'up', 'move', 'wheel'].includes(body.action) ? body.action : 'click',
-          x: num(body.x),
-          y: num(body.y),
-          delta: num(body.delta),
-        }
-      case 'postdrag':
-        return {
-          cmd: 'postdrag',
-          x1: num(body.x1), y1: num(body.y1), x2: num(body.x2), y2: num(body.y2),
-        }
-      case 'move':
-        return { cmd: 'move', x: num(body.x), y: num(body.y), actor: body.source === 'ai' ? 'ai' : 'human' }
-      case 'down':
-      case 'up':
-        /* Coordinates travel with the press: on the monitor backend the pointer
-           has to be put on the target before the button goes down, and after a
-           human click it is returned to where the user's hand left it. A sandbox
-           agent ignores both fields and keeps using its own tracked cursor. */
-        return {
-          cmd: body.type,
-          button: ['left', 'right', 'middle'].includes(body.button) ? body.button : 'left',
-          x: num(body.x),
-          y: num(body.y),
-          actor: body.source === 'ai' ? 'ai' : 'human',
-          restore: body.source === 'human',
-        }
-      case 'click':
-        return {
-          cmd: 'click',
-          x: num(body.x),
-          y: num(body.y),
-          button: ['left', 'right', 'middle'].includes(body.button) ? body.button : 'left',
-          clicks: Math.max(1, Math.min(3, Math.floor(Number(body.clicks) || 1))),
-          actor: body.source === 'ai' ? 'ai' : 'human',
-          /* One atomic round trip: put the pointer on the target, press, release
-             and put it back inside the agent. Without this the pointer stayed on
-             the second screen after a tap, which is the "my mouse turned into
-             another mouse" the user sees. A right click is the exception: it
-             opens a menu, and a menu closes the instant the pointer moves, so
-             restoring 20 ms later meant the menu was never seen at all. */
-          restore: body.source === 'human' && body.button !== 'right',
-        }
-      case 'scroll':
-        return { cmd: 'scroll', x: num(body.x), y: num(body.y), delta: num(body.deltaY) || num(body.deltaX) }
-      case 'key': {
-        /* The panel sends either `text` (one typed character) or `key`
-           (a named key such as enter/esc/win); `keys` is the older array form.
-           The guest agent has separate commands for typing and for chords, so
-           the three shapes are translated here instead of being flattened. */
-        if (typeof body.text === 'string' && body.text !== '') {
-          return { cmd: 'type', text: body.text.slice(0, 64) }
-        }
-        const keys = Array.isArray(body.keys)
-          ? body.keys.filter((k) => typeof k === 'string').slice(0, 8)
-          : (typeof body.key === 'string' && body.key !== '' ? [body.key] : [])
-        if (keys.length === 0) return null
-        // A held modifier must stay down in the guest: Win+D only works if Win is
-        // still pressed when D arrives, so taps and holds are different commands.
-        if (body.hold === true) return { cmd: 'hold', keys, down: body.down !== false }
-        return { cmd: 'key', keys }
-      }
-      default:
-        return null
-    }
-  }
-
-  /* ------------------------------------------------------------ routes */
-
+export function apply(ctx) {
+  ensureDir()
+  resetForDshSession()
   const disposers = []
 
   function route(method, path, handler) {
-    const registration = ctx.webServer.register({
+    const entry = {
       kind: 'exact',
       path,
       handler: async (req, res) => {
-        if (!isDesktop()) {
-          json(res, 501, { ok: false, error: 'desktop-only' })
-          return
-        }
-        if (cfg.loopbackOnly && !isLoopback(req.socket?.remoteAddress ?? '')) {
-          json(res, 403, { ok: false, error: 'loopback-only' })
-          return
-        }
-        if (req.method !== method) {
-          json(res, 405, { ok: false, error: 'method-not-allowed' })
-          return
-        }
+        if (!isLoopback(req.socket?.remoteAddress ?? '')) return json(res, 403, { ok: false, error: 'loopback-only' })
+        if (req.method !== method) return json(res, 405, { ok: false, error: 'method-not-allowed' })
         try {
           await handler(req, res)
         } catch (error) {
-          const code = error?.message === 'bad-request' ? 400 : 500
-          json(res, code, { ok: false, error: code === 400 ? 'bad-request' : 'internal', message: String(error?.message ?? error) })
+          json(res, 500, { ok: false, error: 'internal', message: String(error?.message ?? error) })
         }
       },
-    })
-    disposers.push(registration)
-  }
-
-  function registerTools() {
-    // UI-control only: raising the panel is not system input, so S4's
-    // aiEnabled switch must not gate it. Desktop-only still applies.
-    disposers.push(ctx.tools.register(defineTool({
-      name: 'vd_desktop_open',
-      description: 'Open the local virtual desktop panel. Use when the user asks to use/show the virtual desktop, or when the model decides it needs to see the Windows desktop. Only changes UI visibility; never moves the mouse, types, or presses keys.',
-      parameters: {
-        reason: { type: 'string', description: 'Short reason for opening the panel; for model context only.' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            ok: { type: 'boolean', required: true },
-            state: { type: 'string', required: true },
-            error: { type: 'string' },
-          },
-          additionalProperties: false,
-        },
-        render: (_args, value) => value.ok === true
-          ? [{ type: 'text', text: '虚拟桌面小窗已浮出（floating）。' }]
-          : [{ type: 'text', text: '无法打开虚拟桌面：' + String(value.error ?? 'unknown') }],
-      },
-      async execute(_args, exec) {
-        if (exec.signal?.aborted) throw exec.signal.reason ?? new Error('ABORTED')
-        if (!isDesktop()) return { ok: false, state: '', error: 'desktop-only' }
-        session.openRequest += 1
-        return { ok: true, state: 'floating', error: '' }
-      },
-    })))
-
-    disposers.push(ctx.tools.register(defineTool({
-      name: 'vd_desktop_act',
-      description: 'Act inside the ISOLATED second desktop (the sandbox/VM session shown by this panel). action: move|click|drag|scroll|down|up|key|type|uia|fg|ping. Coordinates are fractions 0..1 of the guest screen. Input is executed inside that session only — the user keeps their own pointer, focus and foreground app. Fails with no-guest-session instead of ever falling back to the local desktop, so it cannot disturb what the user is doing.',
-      parameters: {
-        action: { type: 'string', required: true, description: 'One of move, click, drag, scroll, down, up, key, type, uia, fg, ping.' },
-        x: { type: 'number', description: 'X as a fraction of the guest width (0..1).' },
-        y: { type: 'number', description: 'Y as a fraction of the guest height (0..1).' },
-        x2: { type: 'number', description: 'Drag end X fraction.' },
-        y2: { type: 'number', description: 'Drag end Y fraction.' },
-        button: { type: 'string', description: 'left|right|middle, default left.' },
-        delta: { type: 'number', description: 'Scroll amount, negative scrolls down. Default -120.' },
-        keys: { type: 'string', description: 'Comma separated key names for action=key, e.g. "ctrl,c" or "win,d". Known names incl. ctrl shift alt win enter esc tab space backspace delete home end pageup pagedown up down left right f1-f12 plus single letters/digits.' },
-        text: { type: 'string', description: 'Text to type for action=type.' },
-        depth: { type: 'number', description: 'UIA tree depth for action=uia, default 4.' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            ok: { type: 'boolean', required: true },
-            result: { type: 'string', required: true },
-            error: { type: 'string' },
-          },
-          additionalProperties: false,
-        },
-        render: (_args, value) => (value.ok === true
-          ? [{ type: 'text', text: value.result && value.result.length > 0 ? String(value.result).slice(0, 1500) : '已执行' }]
-          : [{ type: 'text', text: '第二桌面操作失败：' + String(value.error ?? 'unknown') }]),
-      },
-      async execute(args, exec) {
-        if (exec.signal?.aborted) throw exec.signal.reason ?? new Error('ABORTED')
-        if (!isDesktop()) return { ok: false, result: '', error: 'desktop-only' }
-        if (!cfg.guestEnabled) return { ok: false, result: '', error: 'guest-disabled' }
-        // No silent local fallback, ever: driving the user's own desktop under the
-        // name of "virtual desktop" is the failure this tool must make impossible.
-        if (!guest.state.connected) return { ok: false, result: '', error: 'no-guest-session' }
-        const frac = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0)
-        const btn = ['left', 'right', 'middle'].includes(args.button) ? args.button : 'left'
-        /* On this PC's second display the model must drive it exactly like the
-           user does: posted messages, never the hardware pointer. An injected
-           click would move the one system cursor away from whatever the user is
-           doing on their own screen — the boundary this whole tool exists to
-           keep. */
-        const posted = cfg.backend === 'monitor'
-        const x = frac(args.x)
-        const y = frac(args.y)
-        const keyList = typeof args.keys === 'string'
-          ? args.keys.split(',').map((k) => k.trim().toLowerCase()).filter((k) => k.length > 0).slice(0, 8)
-          : []
-        const builders = {
-          move: () => (posted ? { cmd: 'post', action: 'move', x, y } : { cmd: 'move', x: x, y: y }),
-          click: () => (posted
-            ? { cmd: 'post', action: btn === 'right' ? 'rclick' : 'click', x, y }
-            : { cmd: 'click', x: x, y: y, button: btn }),
-          drag: () => (posted
-            ? { cmd: 'postdrag', x1: x, y1: y, x2: frac(args.x2), y2: frac(args.y2) }
-            : { cmd: 'drag', x1: x, y1: y, x2: frac(args.x2), y2: frac(args.y2) }),
-          scroll: () => (posted
-            ? { cmd: 'post', action: 'wheel', x, y, delta: typeof args.delta === 'number' ? args.delta : -120 }
-            : { cmd: 'scroll', x: x, y: y, delta: typeof args.delta === 'number' ? args.delta : -120 }),
-          down: () => (posted ? { cmd: 'post', action: 'down', x, y } : { cmd: 'down', button: btn }),
-          up: () => (posted ? { cmd: 'post', action: 'up', x, y } : { cmd: 'up', button: btn }),
-          key: () => ({ cmd: 'key', keys: keyList }),
-          type: () => ({ cmd: 'type', text: String(args.text ?? '').slice(0, 2000) }),
-          uia: () => ({ cmd: 'uia', depth: typeof args.depth === 'number' ? args.depth : 4, max: 240 }),
-          fg: () => ({ cmd: 'fg' }),
-          ping: () => ({ cmd: 'ping' }),
-        }
-        const build = builders[String(args.action)]
-        if (build === undefined) return { ok: false, result: '', error: 'unknown-action' }
-        const r = await guest.command(build())
-        return { ok: r.ok === true, result: typeof r.text === 'string' ? r.text : '', error: String(r.error ?? '') }
-      },
-    })))
-
-    disposers.push(ctx.tools.register(defineTool({
-      name: 'vd_desktop_status',
-      description: 'Read the virtual desktop state before deciding whether to open it or inject input: panel state, area ratio, 33% gate, AI injection switch and detected screen size.',
-      parameters: {},
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            state: { type: 'string', required: true },
-            areaRatio: { type: 'number', required: true },
-            gateOpen: { type: 'boolean', required: true },
-            aiEnabled: { type: 'boolean', required: true },
-            guestConnected: { type: 'boolean', required: true },
-            screen: {
-              type: 'object',
-              properties: {
-                w: { type: 'number', required: true },
-                h: { type: 'number', required: true },
-                dpiScale: { type: 'number', required: true },
-              },
-              additionalProperties: false,
-            },
-          },
-          additionalProperties: false,
-        },
-        render: (_args, value) => [{
-          type: 'text',
-          text: '虚拟桌面状态：' + value.state + '；面积比 ' + Math.round(value.areaRatio * 100)
-            + '%；33% 门控' + (value.gateOpen ? '已开' : '未开')
-            + '；AI 注入' + (value.aiEnabled ? '已开' : '默认关')
-            + '；第二桌面' + (value.guestConnected ? '已接入（可 act）' : '未接入（沙盒未运行，act 会拒绝）') + '。',
-        }],
-      },
-      async execute(_args, exec) {
-        if (exec.signal?.aborted) throw exec.signal.reason ?? new Error('ABORTED')
-        return {
-          state: session.uiState,
-          areaRatio: session.areaRatio,
-          gateOpen: session.gateOpen,
-          aiEnabled: session.aiEnabled,
-          guestConnected: guest.state.connected === true,
-          screen: { ...session.capture.screen },
-        }
-      },
-    })))
-  }
-
-  /**
-   * Second-desktop backend probe.
-   *
-   * A real "second desktop" (clean wallpaper/tray, its own windows, Win-key
-   * handling, games) needs an independent Windows instance. A single Windows
-   * session has exactly one interactive desktop, so this cannot be faked with
-   * Win32: `CreateDesktop` desktops are never composed, and Ctrl+Win+D only
-   * switches views inside the same session. This probe reports, cheaply and
-   * synchronously, which backend the machine can actually offer, so the panel
-   * can say "not enabled" instead of passing the screen mirror off as one.
-   */
-  const backendProbe = { at: 0, value: null }
-
-  function probeBackend() {
-    const now = Date.now()
-    if (backendProbe.value !== null && now - backendProbe.at < 15000) return backendProbe.value
-    const root = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-    const sys = join(root, 'System32')
-    const has = (name) => {
-      try { return existsSync(join(sys, name)) } catch { return false }
     }
-    const sandbox = has('WindowsSandbox.exe')
-    const hyperv = has('vmcompute.exe') && has('vmms.exe')
-    const value = {
-      mode: sandbox ? 'sandbox' : hyperv ? 'hyperv' : 'none',
-      sandbox,
-      hyperv,
-      rdp: has('mstsc.exe'),
-      hint: sandbox || hyperv ? null : 'no-virtualization-backend',
-    }
-    backendProbe.at = now
-    backendProbe.value = value
-    return value
-  }
-
-  /* The real Win+Tab desktop 2, as painted by compose.ps1. `state.json` lists the
-     windows that were moved there; `layout.json` says where each of them landed on
-     the panel canvas, which is what turns a click in the panel into a click inside
-     a specific window. Cached briefly because both files are rewritten ~5x/s. */
-  const desk2Cache = { at: 0, value: null }
-  function desk2Surface() {
-    /* Retired on purpose. The old "desktop 2" was a desktop object painted by
-       compose.ps1: real windows, but a hand-drawn taskbar, icon column and tray,
-       and no shell of its own. The second desktop is now the isolated Windows
-       Sandbox session streamed by the guest agent, which HAS a real explorer,
-       taskbar, Start menu and tray. Keeping the old surface reachable only made
-       the panel fall back to the fake picture, so it is switched off here. */
-    return { active: false, mode: null, desktop: null, layout: null }
-    const now = Date.now()
-    if (desk2Cache.value !== null && now - desk2Cache.at < 400) return desk2Cache.value
-    const dir = join(tmpdir(), 'dsh-vd-compose')
-    let state = null
-    let layout = null
-    try { state = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')) } catch {}
-    try { layout = JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8')) } catch {}
-    /* `active` only needs the mode: an empty second desktop is still a second
-       desktop, and falling back to the local mirror just because nothing is
-       running there yet is what made the panel look like it had "nothing inside".
-       A detached desktop object (CreateDesktop) reports itself from layout.json:
-       there is no state file, because its windows are enumerated live. */
-    const layoutObject = layout?.desktopObject === true
-      && typeof layout.updated === 'string'
-      && (Date.now() - Date.parse(layout.updated)) < 6000
-    const active = state?.mode === 'native-vd' || layoutObject
-    const value = {
-      active,
-      mode: layoutObject ? 'desktop-object' : (state?.mode ?? null),
-      desktop: layoutObject ? (layout?.desktopName ?? null) : (state?.desktop ?? null),
-      object: layoutObject,
-      layout,
-    }
-    desk2Cache.at = now
-    desk2Cache.value = value
-    return value
-  }
-
-  /* Panel pixel -> window client pixel. The panel renders the frame with
-     object-fit:fill, so the browser already hands us 0..1 of the compose canvas. */
-  function desk2Hit(surface, nx, ny) {
-    const layout = surface.layout
-    if (!layout || !Array.isArray(layout.windows)) return null
-    const cx = nx * layout.canvas.w
-    const cy = ny * layout.canvas.h
-    const scale = layout.scale || 1
-    for (let i = layout.windows.length - 1; i >= 0; i -= 1) {
-      const w = layout.windows[i]
-      if (cx < w.canvas.x || cy < w.canvas.y) continue
-      if (cx > w.canvas.x + w.canvas.w || cy > w.canvas.y + w.canvas.h) continue
-      const screenX = w.screen.x + (cx - w.canvas.x) / scale
-      const screenY = w.screen.y + (cy - w.canvas.y) / scale
-      const x = Math.round(screenX - w.client.x)
-      const y = Math.round(screenY - w.client.y)
-      return {
-        hwnd: w.hwnd,
-        x: Math.max(0, Math.min(Math.max(1, w.client.w - 1), x)),
-        y: Math.max(0, Math.min(Math.max(1, w.client.h - 1), y)),
-      }
-    }
-    return null
-  }
-
-  function registerRoutes() {  route('GET', '/dsh-virtual-desktop/status', (req, res) => {
-    session.capture.lastHit = Date.now()
-    json(res, 200, {
-      ok: true,
-      state: session.uiState,
-      prevState: session.prevState,
-      agent: {
-        connected: session.capture.connected,
-        screen: session.capture.screen,
-        capture: {
-          seq: session.capture.seq,
-          available: session.capture.error === null && session.capture.frame !== null,
-          error: session.capture.error,
-        },
-      },
-      injection: {
-        aiEnabled: session.aiEnabled,
-        gateOpen: session.gateOpen,
-        areaRatio: session.areaRatio,
-        controller: session.controller,
-        lastInterrupt: session.interrupt,
-        // Whether the local mirror may be clicked at all. Default false: a mirror
-        // click is a click on the user's own desktop.
-        localInput: cfg.localInputEnabled === true,
-      },
-      build: { version: buildVersion },
-      backend: probeBackend(),
-      // Which pixels the panel is currently showing: the isolated second
-      // desktop once its session is attached, otherwise the local mirror.
-      source: guestIsLive() ? 'guest' : 'local',
-      /* Which engine is supposed to be producing the second picture. 'monitor'
-         plugs a real extended display into this session (same disk, same shell);
-         'sandbox' boots a separate Windows image. */
-      backendMode: cfg.backend,
-      monitor: {
-        active: monitor.vdd !== null,
-        agent: monitor.agent !== null,
-        ready: guest.state.connected === true,
-        restarts: monitor.restarts,
-        error: monitor.error,
-        log: monitor.logFile,
-        width: cfg.monitorWidth,
-        fps: cfg.monitorFps,
-        quality: cfg.monitorQuality,
-      },
-      /* True when the panel is looking at the real Windows desktop 2 and can be
-         clicked: compose.ps1 has windows laid out, so a click is forwarded as a
-         window message instead of a local SendInput. */
-      secondDesktop: (() => {
-        const surface = desk2Surface()
-        return {
-          active: surface.active,
-          mode: surface.mode,
-          desktop: surface.desktop,
-          windows: surface.layout?.windows?.length ?? 0,
-        }
-      })(),
-      guest: { ...guest.summary(), enabled: cfg.guestEnabled, live: guestIsLive() },
-      maximize: { mode: session.fullscreen.mode, error: session.fullscreen.error },
-      vd: { lastAction: session.vd.action, ok: session.vd.ok, error: session.vd.error },
-      wire: { signal: false, tools: ['vd_desktop_open', 'vd_desktop_status', 'vd_desktop_act'] },
-      ui: {
-        openRequest: session.openRequest,
-        config: {
-          panelWidth: cfg.panelWidth,
-          panelHeight: cfg.panelHeight,
-          minPanelWidth: cfg.minPanelWidth,
-          minPanelHeight: cfg.minPanelHeight,
-          maxPanelWidthRatio: cfg.maxPanelWidthRatio,
-          maxPanelHeightRatio: cfg.maxPanelHeightRatio,
-          panelRight: cfg.panelRight,
-          panelBottom: cfg.panelBottom,
-          areaGate: cfg.areaGate,
-          statusIntervalMs: cfg.statusIntervalMs,
-          frameIntervalMs: cfg.captureIntervalMs,
-          dotOffset: cfg.dotOffset,
-          dotSize: cfg.dotSize,
-          dotRight: cfg.dotRight,
-          dotTop: cfg.dotTop,
-        },
-      },
-      bind: '127.0.0.1',
-    })
-  })
-
-  route('GET', '/dsh-virtual-desktop/frame', async (req, res) => {
-    session.capture.lastHit = Date.now()
     try {
-      if (guestIsLive()) {
-        res.writeHead(200, {
-          'content-type': 'image/jpeg',
-          'cache-control': 'no-store',
-          'x-dsh-vd-seq': String(guest.state.seq),
-          'x-dsh-vd-source': 'guest',
-        })
-        res.end(guest.state.frame)
+      disposers.push(ctx.webServer.register(entry))
+    } catch (error) {
+      // DSH 热重载/重复装载时同一个插件的旧实例可能还没 dispose，路由会已存在。
+      // 复用旧路由即可，不要让整个插件变成“异常”而打不开。
+      if (/duplicate exact route/i.test(String(error?.message ?? error))) {
+        log('route already registered, reuse: ' + path)
         return
       }
-      const frame = await waitForFrame()
-      res.writeHead(200, {
-        'content-type': 'image/jpeg',
-        'cache-control': 'no-store',
-        'x-dsh-vd-seq': String(session.capture.seq),
-        'x-dsh-vd-source': 'local',
-      })
-      res.end(frame)
-    } catch (error) {
-      json(res, 503, { ok: false, error: 'agent-offline', message: String(error?.message ?? error) })
+      throw error
     }
+  }
+
+  /* 状态：DSH 面板、工具、以及「未认证」提示都读它。
+     f41/功能A：?conv=<会话标识> 时额外算出 ownedByMe，前端据此决定圆点红不红。 */
+  route('GET', '/dsh-virtual-desktop/status', (req, res) => {
+    let conv = ''
+    try { conv = normConv(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('conv')) } catch {}
+    json(res, 200, readStatus(conv))
   })
 
-  // Continuous MJPEG stream. An <img src> pointing here renders natively in
-  // Chromium at whatever rate frames arrive, which removes the per-frame HTTP
-  // round trip that made the first version feel choppy.
-  route('GET', '/dsh-virtual-desktop/stream', async (req, res) => {
-    session.capture.lastHit = Date.now()
-    if (cfg.guestEnabled) guest.ensureListening()
-    // Guest pixels take over whenever a second-desktop session is attached.
-    // Mirroring the primary screen here is the exact bug this rewrite exists to
-    // remove, so once a guest is connected it becomes the only source.
-    if (cfg.guestEnabled && guest.state.connected) {
-      res.writeHead(200, {
-        'content-type': 'multipart/x-mixed-replace; boundary=' + GUEST_BOUNDARY,
-        'cache-control': 'no-store, no-cache, must-revalidate',
-        connection: 'keep-alive',
-        'x-accel-buffering': 'no',
-        'x-dsh-vd-source': 'guest',
-      })
-      guest.streams.add(res)
-      const dropGuest = () => guest.streams.delete(res)
-      req.on('close', dropGuest)
-      req.on('error', dropGuest)
-      res.on('error', dropGuest)
-      res.on('close', dropGuest)
-      if (guest.state.frame !== null) {
-        try {
-          const gframe = guest.state.frame
-          res.write('--' + GUEST_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: '
-            + gframe.length + '\r\n\r\n')
-          res.write(gframe)
-          res.write('\r\n')
-        } catch {
-          dropGuest()
-        }
-      }
-      return
+  /* 认证：弹一次登录框，成功即写 auth.json + 凭据管理器 */
+  route('POST', '/dsh-virtual-desktop/auth', async (req, res) => {
+    const body = await readBody(req)
+    if (body.action === 'reset') {
+      writeJson(AUTH_PATH, { authenticated: false, user: '', reason: 'reset', at: new Date().toISOString() })
+      return json(res, 200, { ok: true, authenticated: false })
     }
-    // The stream itself must start the capture helper: the client only attaches
-    // once a frame exists, so waiting for /frame here deadlocks (nothing pulls,
-    // nothing produces).
-    startCapture()
-    res.writeHead(200, {
-      'content-type': 'multipart/x-mixed-replace; boundary=' + STREAM_BOUNDARY,
-      'cache-control': 'no-store, no-cache, must-revalidate',
-      connection: 'keep-alive',
-      'x-accel-buffering': 'no',
-    })
-    session.capture.streams.add(res)
-    const drop = () => session.capture.streams.delete(res)
-    req.on('close', drop)
-    req.on('error', drop)
-    res.on('error', drop)
-    res.on('close', drop)
-    if (session.capture.frame !== null) {
-      try {
-        const frame = session.capture.frame
-        res.write('--' + STREAM_BOUNDARY + '\r\nContent-Type: image/jpeg\r\nContent-Length: ' + frame.length + '\r\n\r\n')
-        res.write(frame)
-        res.write('\r\n')
-      } catch {
-        drop()
+    const auth = await waitForAuth()
+    json(res, 200, { ok: auth.authenticated === true, authenticated: auth.authenticated === true, reason: auth.reason })
+  })
+
+  /* 形态与位置：小屏 / 大窗，以及小屏允许待着的范围（DSH 传过来的屏幕坐标） */
+  route('POST', '/dsh-virtual-desktop/view', async (req, res) => {
+    const body = await readBody(req)
+    const mode = body.mode === 'big' || body.mode === 'mini' ? body.mode : undefined
+    if (mode) writeView(mode)
+    // f40: diag/diagFull 透传移除（client.js 不再上报，宿主不读）
+    const view = writeUi({ mode, rect: body.rect, area: body.area, reset: body.reset === true })
+    // 宿主开着就让它下一轮（200ms）自己切；没开就只记着，等打开时用
+    json(res, 200, { ok: true, view, status: readStatus() })
+  })
+
+  /* 打开：未认证先认证；认证过了就直接开真子会话。
+     deferShow=true：先把宿主和子会话拉起来但窗口保持隐藏，前端走「圆点出现→绿→灰→小屏出现」的揭示动画。
+     f41/功能A：body.convId 是调用方会话标识（兼容旧名 body.conv）。已有占用且不是自己 → 直接拒绝，不 spawn 宿主。
+       没有 conv（MCP 工具 / 旧客户端）时不抢锁也不拒：没有会话身份就没有认主资格，
+       保持现有归属不变（工具层的完整语义留给 T04 用会话上下文重做）。 */
+  route('POST', '/dsh-virtual-desktop/open', async (req, res) => {
+    const body = await readBody(req)
+    const deferShow = body.deferShow === true
+    const conv = normConv(body.convId ?? body.conv)
+    const owner = readOwner()
+    if (conv && ownerActive(owner) && owner.conv !== conv) {
+      state.lastOpenError = 'occupied'
+      log('open refused conv=' + conv + ' owner=' + owner.conv)
+      return json(res, 200, {
+        ok: false,
+        error: 'occupied',
+        reason: 'occupied',
+        ownerConvId: owner.conv,
+        status: readStatus(conv),
+      })
+    }
+    const auth = readAuth()
+    if (!auth.authenticated) {
+      const done = await waitForAuth()
+      if (!done.authenticated) {
+        state.lastOpenError = 'not-authenticated'
+        return json(res, 200, { ok: false, error: 'not-authenticated', status: readStatus(conv) })
       }
     }
+    // 认证过了才认主：用户叉掉登录框不该白占一把锁。
+    if (conv) claimOwner(conv)
+    // 认主成功就把上一次的拒绝原因洗掉，别让 /status.error 一直挂着旧的 'occupied'
+    state.lastOpenError = ''
+    if (dsvdAlive()) {
+      if (deferShow) {
+        // 已经开着：先藏起来（如果本来可见），等前端圆点动画结束再 /show
+        try { writeFileSync(HIDE_FLAG, '1') } catch {}
+        await new Promise((r) => setTimeout(r, 350))
+        armDot()
+        const status = readStatus(conv)
+        return json(res, 200, { ok: status.connected === true, deferred: status.connected === true, status })
+      }
+      // 已经开着且前端不是揭示模式：隐藏状态就先拿出来，不再重连
+      try { rmSync(HIDE_FLAG, { force: true }) } catch {}
+      armDot()
+      await new Promise((r) => setTimeout(r, 600))
+      return json(res, 200, { ok: true, deferred: false, status: readStatus(conv) })
+    }
+    if (!readUi()) writeUi({ mode: readView(), reset: true })
+    const started = spawnHost({ hidden: deferShow })
+    if (!started.ok) {
+      // 没拉起来就把刚认的主退掉，别让一次失败的开占着锁
+      if (conv) releaseOwner('open-failed')
+      return json(res, 200, { ok: false, error: started.error, status: readStatus(conv) })
+    }
+    const status = await waitForConnected(45000, conv)
+    if (status.connected) armDot()
+    json(res, 200, { ok: status.connected === true, deferred: deferShow && status.connected === true, status: readStatus(conv) })
   })
 
-  /* ------------------------------------------- guest (real second desktop) */
-
-  route('GET', '/dsh-virtual-desktop/guest', (req, res) => {
-    json(res, 200, { ok: true, enabled: cfg.guestEnabled, live: guestIsLive(), ...guest.summary() })
-  })
-
-  // The pointer lives in the guest session and is deliberately absent from the
-  // JPEG, so the client needs it as its own cheap pollable value. Coordinates
-  // come back normalized to the guest viewport, not the host screen.
-  route('GET', '/dsh-virtual-desktop/guest/cursor', (req, res) => {
-    const s = guest.state
-    const h = s.hello ?? {}
-    const vw = h.vw || h.w || 0
-    const vh = h.vh || h.h || 0
-    const c = s.cursor
+  /* 关闭：真关宿主 + 释放占用锁。
+     f41/功能A：这里**故意不校验 conv** —— 「关闭」是显式用户操作，任何对话都能关，
+     这也是占用对话被删/找不到时唯一的解死锁出口（配合设置面板的「强制关闭」按钮）。
+     body.force 只用于日志区分「普通关闭」与「设置面板里的强制关闭」。 */
+  route('POST', '/dsh-virtual-desktop/close', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}))
+    const stopped = stopHost()
+    disarmDot()
+    const released = releaseOwner(body.force === true ? 'force-close' : 'close')
+    // 真关闭之后下次重开回到小屏（大窗的 X 只缩回小屏，不再真关）
+    writeView('mini')
     json(res, 200, {
       ok: true,
-      connected: s.connected === true,
-      x: vw > 0 ? (c.x - (h.vx || 0)) / vw : -1,
-      y: vh > 0 ? (c.y - (h.vy || 0)) / vh : -1,
-      // Windows hides the system cursor whenever the last input was from the
-      // keyboard, and inside a freshly moved session it often reports invisible.
-      // For a remote view the position is what matters, so the overlay follows
-      // the connection, not the shell's cursor visibility flag (kept as rawVisible).
-      visible: s.connected === true && vw > 0 && vh > 0 && c.x >= 0,
-      rawVisible: c.visible === 1,
-      down: c.down === 1,
-      at: c.at,
-      age: c.at > 0 ? Date.now() - c.at : null,
-      viewport: { w: vw, h: vh },
+      stopped,
+      force: body.force === true,
+      releasedConv: released?.conv ?? '',
+      status: readStatus(normConv(body.convId)),
     })
   })
 
-  route('POST', '/dsh-virtual-desktop/guest/command', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    const readOnly = ['ping', 'uia', 'fg']
-    const inputCmds = ['move', 'down', 'up', 'click', 'drag', 'scroll', 'key', 'hold', 'type']
-    const privileged = ['run', 'quit']
-    const cmd = typeof body.cmd === 'string' ? body.cmd : ''
-    if (!readOnly.includes(cmd) && !inputCmds.includes(cmd) && !privileged.includes(cmd)) {
-      json(res, 400, { ok: false, error: 'unknown-cmd', cmd })
-      return
-    }
-    if (privileged.includes(cmd) && !cfg.guestAllowExec) {
-      json(res, 403, { ok: false, error: 'exec-disabled' })
-      return
-    }
-    if (!guest.state.connected) {
-      json(res, 503, { ok: false, error: 'guest-offline' })
-      return
-    }
-    if (inputCmds.includes(cmd) && body.source === 'ai' && !cfg.aiEnabled) {
-      json(res, 403, { ok: false, error: 'ai-disabled' })
-      return
-    }
-    const payload = { ...body }
-    delete payload.source
-    const r = await guest.command(payload)
-    json(res, r.ok ? 200 : 502, { ok: r.ok === true, error: r.error ?? null, result: r.text ?? null })
+  /* 小圆点：把窗口藏起来 / 再拿出来（都不动子会话连接，也不退出宿主） */
+  route('POST', '/dsh-virtual-desktop/hide', (req, res) => {
+    ensureDir()
+    try { writeFileSync(HIDE_FLAG, '1') } catch {}
+    setTimeout(() => json(res, 200, { ok: true, status: readStatus() }), 450)
   })
 
-  route('GET', '/dsh-virtual-desktop/guest/uia', async (req, res) => {
-    if (!guest.state.connected) {
-      json(res, 503, { ok: false, error: 'guest-offline' })
-      return
-    }
-    const r = await guest.command({ cmd: 'uia', depth: 4, max: 240 }, 15000)
-    let tree = null
-    try { tree = r.text ? JSON.parse(r.text) : null } catch { tree = null }
-    json(res, r.ok ? 200 : 502, { ok: r.ok === true, tree, error: r.error ?? null })
+  route('POST', '/dsh-virtual-desktop/show', (req, res) => {
+    try { rmSync(HIDE_FLAG, { force: true }) } catch {}
+    setTimeout(() => json(res, 200, { ok: true, status: readStatus() }), 450)
   })
 
-  route('POST', '/dsh-virtual-desktop/backend', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    const action = body.action
-    if (!['start', 'stop', 'status', 'check', 'enable'].includes(action)) {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    let r
-    /* `enable` is the one-time setup: it asks Windows for elevation from the panel
-       so the user is not expected to find a .cmd file by hand. It always answers
-       "restart needed", because the features only take effect after a boot. */
-    if (action === 'enable') {
-      r = await guest.backendEnable()
-      json(res, r && r.ok !== false ? 200 : 502, { action, ...r })
-      return
-    }
-    if (action === 'start') r = await guest.backendStart()
-    else if (action === 'stop') r = await guest.backendStop()
-    else if (action === 'check') r = await guest.backendCheck()
-    else r = await guest.backendStatus()
-    if (action === 'check') session.sandboxInstalled = !!(r && r.sandboxInstalled === true)
-    // A successful start proves the binaries exist, even if the last `check` was
-    // cached from before the feature was enabled.
-    if (action === 'start' && r && r.ok !== false) session.sandboxInstalled = true
-    if (action === 'stop') {
-      // Close the panel streams so the client falls back to the local mirror
-      // instead of holding a half-dead picture.
-      for (const s of guest.streams) { try { s.end() } catch {} }
-      guest.streams.clear()
-      session.guest.state.connected = false
-    }
-    json(res, r && r.ok !== false ? 200 : 502, { action, ...r })
-  })
-
-  /* Development harness. Serves the real client script and a bare page that
-     mounts it with a one-line stub context, so the panel's pointer handling can
-     be driven in an ordinary browser tab instead of through the shell. Same
-     origin as the control plane, so every fetch the client makes is real. */
-  route('GET', '/dsh-virtual-desktop/client.js', async (req, res) => {
+  /* 设置面板等模态出现时：大窗让位；小屏整体隐藏（f24 起设置与小屏互斥），关闭后恢复 */
+  route('POST', '/dsh-virtual-desktop/suspend', async (req, res) => {
+    const body = await readBody(req)
+    ensureDir()
+    const panel = body.panel && [body.panel.x, body.panel.y, body.panel.w, body.panel.h].every(Number.isFinite)
+      ? {
+          x: Math.round(body.panel.x), y: Math.round(body.panel.y),
+          w: Math.round(body.panel.w), h: Math.round(body.panel.h),
+          // 1 = 坐标相对 DSH 客户区，由宿主用真实窗口原点还原成屏幕坐标。
+          // 不用 window.screenX，因为拖窗时它会滞后，导致挖洞位置偏移。
+          rel: body.panel.rel === 1 ? 1 : 0,
+        }
+      : null
     try {
-      const body = readFileSync(join(here, 'client.js'))
-      res.writeHead(200, {
-        'content-type': 'application/javascript; charset=utf-8',
-        'cache-control': 'no-store',
-      })
-      res.end(body)
-    } catch (error) {
-      json(res, 500, { ok: false, error: String(error) })
-    }
+      if (body.on === true) writeFileSync(SUSPEND_FLAG, '1')
+      else rmSync(SUSPEND_FLAG, { force: true })
+      if (panel && panel.w > 120 && panel.h > 100) writeFileSync(PANEL_PATH, JSON.stringify(panel))
+      else rmSync(PANEL_PATH, { force: true })
+    } catch {}
+    json(res, 200, { ok: true, suspended: body.on === true, panel })
   })
 
-  /* Raise the same counter the `vd_desktop_open` tool raises. Handy for
-     scripted checks and for reopening the panel after a restart without
-     fishing for the button in the shell. */
-  route('POST', '/dsh-virtual-desktop/open', async (req, res) => {
-    session.openRequest += 1
-    json(res, 200, { ok: true, openRequest: session.openRequest })
-  })
-
-  route('GET', '/dsh-virtual-desktop/harness', async (req, res) => {
-    const selftest = String(req.url || '').includes('selftest=1')
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-    res.end(`<!doctype html><meta charset="utf-8"><title>panel harness</title>
-<style>html,body{margin:0;height:100%;background:#15171c;color:#9aa3b2;font:13px system-ui}</style>
-<p style="padding:14px">panel harness</p>
-<script>window.__ModuleLoader__={load(d){window.__mod=d}}
-window.addEventListener('error', function (e) {
-  fetch('/dsh-virtual-desktop/debug', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind: 'window-error', msg: String(e.message), src: String(e.filename) + ':' + e.lineno + ':' + e.colno, stack: String(e.error && e.error.stack).slice(0, 600) }) })
-})</script>
-<script src="/dsh-virtual-desktop/client.js"></script>
-<script>window.__mod.factory(function(){return {}}).apply({effect:function(fn){fn()}})</script>
-${selftest ? `<script>
-/* Headless self-test: fires the same pointer sequence a hand would, so the
-   server-side debug log shows exactly what the panel decided. */
-setTimeout(function () {
-  fetch('/dsh-virtual-desktop/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-}, 500)
-setTimeout(function () {
-  const img = document.querySelector('.dsh-vd-frame')
-  if (!img) { console.warn('no-frame'); return }
-  const r = img.getBoundingClientRect()
-  const at = function (fx, fy, type, button) {
-    const e = new PointerEvent(type, {
-      bubbles: true, cancelable: true, pointerId: 1, button: button || 0,
-      clientX: r.left + r.width * fx, clientY: r.top + r.height * fy,
-    })
-    img.dispatchEvent(e)
-  }
-  at(0.5, 0.5, 'pointerdown')
-  setTimeout(function () { at(0.5, 0.5, 'pointerup'); }, 60)
-  setTimeout(function () { at(0.3, 0.4, 'pointerdown', 2); at(0.3, 0.4, 'pointerup', 2) }, 400)
-}, 2500)
-</script>` : ''}`)
-  })
-
-  /* Diagnostic tap for the panel UI: the client reports what it saw (state,
-     measured ratio, gate, viewport) so "a click does nothing" can be answered
-     from a log instead of guessed at. Writes one short line per press. */
-  route('POST', '/dsh-virtual-desktop/debug', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
+  /* f41/功能B：页面归属。前端每 120ms 轮询里探测一次「是否还在对话页」并在这里
+     上报。on=true 表示离开了对话页 → 宿主把小屏 park 到屏外（与设置互斥同一条路径，
+     两源叠加时任一源仍为 on 就保持隐藏）；on=false 表示回到对话页 → 可能触发恢复。
+     宿主没在跑时也照写：flag 由 resetForDshSession / stopHost 清理，不会留脏。 */
+  route('POST', '/dsh-virtual-desktop/page', async (req, res) => {
+    const body = await readBody(req)
+    ensureDir()
+    const on = body.on === true
     try {
-      appendFileSync(join(tmpdir(), 'dsh-vd-client.log'), JSON.stringify(body) + '\n')
+      if (on) writeFileSync(PAGE_FLAG, '1')
+      else rmSync(PAGE_FLAG, { force: true })
+    } catch {}
+    json(res, 200, { ok: true, pageAway: on })
+  })
+
+  /* f50/诊断（纯只读、无副作用）：前端每 2s 把 window.__dvdDotDebug() 的快照 POST 到
+     这里，服务端覆盖写到 %TEMP%\vd\dot-diag.json，主理人用 Read 工具直接读该文件
+     即可拿到真实 DOM 数据，无需用户开 console。复用 route() 的 loopback 校验与
+     readBody 体积上限；整个 handler try/catch 全包，写失败静默返回 ok，绝不影响
+     任何已有路由或定位逻辑。 */
+  route('POST', '/dsh-virtual-desktop/diag', async (req, res) => {
+    const body = await readBody(req, 262144)
+    ensureDir()
+    try {
+      const snapshot = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+      writeFileSync(DIAG_PATH, JSON.stringify(snapshot, null, 2), 'utf8')
     } catch {}
     json(res, 200, { ok: true })
   })
 
-  route('POST', '/dsh-virtual-desktop/state', async (req, res) => {    const body = await readBody(req, cfg.maxBodyBytes)
-    const allowed = ['floating', 'sidebar', 'minimized', 'maximized']
-    if (!allowed.includes(body.state)) {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    if (typeof body.areaRatio === 'number' && Number.isFinite(body.areaRatio)) {
-      session.areaRatio = Math.max(0, Math.min(1, body.areaRatio))
-    }
-    session.uiState = body.state
-    // The panel is hidden in maximized state, so its measured ratio is zero;
-    // the full physical screen is the effective injection surface instead.
-    if (body.state === 'maximized') {
-      session.areaRatio = 1
-      session.gateOpen = true
-    } else {
-      session.gateOpen = session.areaRatio > cfg.areaGate
-    }
-    json(res, 200, { ok: true, state: session.uiState, gateOpen: session.gateOpen, areaRatio: session.areaRatio })
+  /* 设置：分辨率 / 画质 / 优先级 / 窗口模式，改完重启宿主生效 */
+  route('GET', '/dsh-virtual-desktop/settings', (req, res) => {
+    json(res, 200, { ok: true, settings: readSettings() })
   })
 
-  route('POST', '/dsh-virtual-desktop/ai/toggle', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    if (typeof body.enabled !== 'boolean') {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
+  route('POST', '/dsh-virtual-desktop/settings', async (req, res) => {
+    const body = await readBody(req)
+    const settings = saveSettings(body.settings ?? body)
+    let restarted = false
+    if (body.restart === true && dsvdAlive()) {
+      stopHost()
+      await new Promise((r) => setTimeout(r, 800))
+      spawnHost()
+      await waitForConnected()
+      restarted = true
     }
-    if (body.enabled && !session.gateOpen) {
-      json(res, 403, { ok: false, error: 'gate-closed' })
-      return
-    }
-    session.aiEnabled = body.enabled
-    if (body.enabled) session.controller = 'ai'
-    else interrupt('user', session.seq)
-    json(res, 200, { ok: true, enabled: session.aiEnabled })
+    json(res, 200, { ok: true, settings, restarted, status: readStatus() })
   })
 
-  route('POST', '/dsh-virtual-desktop/interrupt', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    interrupt(typeof body.reason === 'string' ? body.reason : 'user', body.seq)
-    json(res, 200, { ok: true, interrupted: true, controller: 'human', at: session.interrupt.at })
-  })
+  /* ---------------------------------------------------------------- 工具 */
 
-  route('POST', '/dsh-virtual-desktop/input', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    const mouseTypes = ['move', 'down', 'up', 'click', 'scroll', 'post', 'postdrag']
-    const allTypes = [...mouseTypes, 'key']
-    if (!allTypes.includes(body.type) || !['human', 'ai'].includes(body.source)) {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    // The area gate exists so a model cannot drive the user's own desktop while
-    // they are not looking at it. A guest session needs no such protection for a
-    // human click: the pixels are isolated, so pointing at the panel is already
-    // "on the second monitor". Only the local mirror and AI-driven input stay gated.
-    const targetsGuest = cfg.guestEnabled && guest.state.connected
-    /* Real desktop 2 owns the click when it is the thing on screen: the pixels in
-       the panel were painted by windows that live there, so the message goes to
-       whichever window owns that pixel. Nothing is sent to this machine's own
-       pointer, which is exactly why this path is allowed while the mirror one is
-       not. */
-    if (!targetsGuest) {
-      const surface = desk2Surface()
-      if (surface.active) {
-        const deskArgs = surface.object ? ['-DesktopName', cfg.desktopObjectName] : []
-        const send = (extra) => runPowerShell('tools/vd-input.ps1', [...extra, ...deskArgs], 20000)
-        if (body.type === 'key') {
-          const hwnd = session.desk2Focus ?? session.desk2?.hwnd ?? null
-          if (hwnd === null) {
-            json(res, 409, { ok: false, error: 'no-desk2-window' })
-            return
-          }
-          const extra = ['-Hwnd', String(hwnd)]
-          if (typeof body.text === 'string' && body.text !== '') {
-            extra.push('-Action', 'type', '-Text', body.text.slice(0, 64))
-          } else if (typeof body.key === 'string' && body.key !== '') {
-            extra.push('-Action', 'key', '-Key', body.key)
-          } else {
-            json(res, 400, { ok: false, error: 'bad-request' })
-            return
-          }
-          const kres = await send(extra)
-          if (kres.value === null) {
-            json(res, 502, { ok: false, error: kres.error ?? 'input-failed' })
-            return
-          }
-          json(res, 200, { ok: true, target: 'desk2', hwnd, ...kres.value })
-          return
-        }
-        const hasPoint = typeof body.x === 'number' && typeof body.y === 'number'
-        const point = hasPoint ? desk2Hit(surface, body.x, body.y) : null
-        if (body.type === 'down' && body.source === 'human' && hasPoint) {
-          logLine('desk2 down ' + body.x.toFixed(3) + ',' + body.y.toFixed(3)
-            + ' hit=' + (point === null ? 'none' : point.hwnd))
-        }
-        /* Dragging a window by its title bar cannot be delegated to the window:
-           DefWindowProc would enter a real mouse-move loop and read the physical
-           cursor, which is on desktop 1. So the title strip is intercepted here
-           and the window is moved with SetWindowPos as the pointer travels. */
-        if (session.desk2WinDrag !== undefined && body.type === 'move') {
-          const drag = session.desk2WinDrag
-          const pt = desk2PointToScreen(surface.layout, body.x, body.y)
-          if (pt !== null) {
-            const nx = Math.round(pt.x - drag.dx)
-            const ny = Math.round(pt.y - drag.dy)
-            runPowerShell('tools/vd-input.ps1', ['-Hwnd', String(drag.hwnd), '-Action', 'winmove',
-              '-X', String(nx), '-Y', String(ny), ...deskArgs], 15000).catch(() => {})
-            json(res, 200, { ok: true, target: 'desk2', hwnd: drag.hwnd, move: { x: nx, y: ny } })
-            return
-          }
-        }
-        if (session.desk2WinDrag !== undefined && (body.type === 'up' || body.type === 'click')) {
-          const drag = session.desk2WinDrag
-          session.desk2WinDrag = undefined
-          json(res, 200, { ok: true, target: 'desk2', hwnd: drag.hwnd, release: true })
-          return
-        }
-        /* Hover is not forwarded: every message costs a PowerShell round trip, and
-           a pointer moving across the picture would spawn dozens of processes a
-           second. Move only while a button is held, which is what dragging a
-           slider or selecting text actually needs. */
-        if (body.type === 'move' && session.desk2Drag === undefined) {
-          json(res, 200, { ok: true, target: 'desk2', hit: point !== null, skipped: 'hover' })
-          return
-        }
-        if (point === null) {
-          if (body.type === 'up' && session.desk2Drag) {
-            const drag = session.desk2Drag
-            session.desk2Drag = undefined
-            await send(['-Hwnd', String(drag.hwnd), '-Action', 'up',
-              '-X', String(drag.x), '-Y', String(drag.y)])
-            json(res, 200, { ok: true, target: 'desk2', hwnd: drag.hwnd, release: true })
-            return
-          }
-          // Clicking the wallpaper (or a gap between windows) is not an error: a
-          // real desktop would just focus itself. Say "nothing hit" and move on.
-          // Icons are the exception: they are shell objects, so a hit there is
-          // reported back and a second click within a second starts the item on
-          // desktop 2 (never on the desktop the user is sitting on).
-          if (hasPoint) {
-            /* A detached desktop has no shell views, so its icon rectangles come
-               straight from the compositor (real shortcuts from the Desktop
-               folders). Only the virtual-desktop mode still needs the explorer
-               list view probe. */
-            const layoutIcons = surface.object ? surface.layout?.layers?.icons?.items : null
-            const items = Array.isArray(layoutIcons) ? layoutIcons : await desk2Icons(false)
-            const icon = desk2IconAt(items, surface.layout, body.x, body.y)
-            if (icon !== null) {
-              const now = Date.now()
-              if (body.type === 'down') {
-                if (session.lastIcon !== undefined && session.lastIcon !== null
-                  && session.lastIcon.name === icon.name && now - session.lastIcon.at < 900) {
-                  session.lastIcon = null
-                  if (typeof icon.path === 'string' && icon.path !== '') launchOnDesk2(icon.path, icon.name)
-                  json(res, 200, { ok: true, target: 'desk2', hit: 'icon', icon: icon.name, launched: typeof icon.path === 'string' })
-                  return
-                }
-                session.lastIcon = { name: icon.name, at: now }
-              }
-              json(res, 200, {
-                ok: true, target: 'desk2', hit: 'icon', icon: icon.name,
-                path: typeof icon.path === 'string' ? icon.path : null,
-              })
-              return
-            }
-            const area = desk2AreaAt(surface.layout, body.x, body.y)
-            if (area === 'taskbar' && body.type === 'down') {
-              const pill = desk2TaskbarItemAt(surface.layout, body.x, body.y)
-              if (pill !== null) {
-                /* A pin with no live window is a launcher; a pin or button that
-                   owns a window just raises it. */
-                if ((pill.hwnd === 0 || pill.hwnd === null) && typeof pill.path === 'string' && pill.path !== '') {
-                  launchOnDesk2(pill.path, pill.title)
-                  json(res, 200, { ok: true, target: 'desk2', hit: 'taskbar-launch', title: pill.title ?? null })
-                  return
-                }
-                const raised = desk2Raise(pill.hwnd)
-                json(res, 200, {
-                  ok: true, target: 'desk2', hit: 'taskbar-app',
-                  hwnd: pill.hwnd, title: pill.title ?? null, raised,
-                })
-                return
-              }
-              /* The bar is drawn by the compositor, so an empty spot (start logo,
-                 clock, background) is not a real taskbar button: do nothing. The
-                 old code forwarded it to desk2-tray.ps1, which clicks the REAL
-                 taskbar — that would pop a menu on the user's own desktop. */
-              json(res, 200, { ok: true, target: 'desk2', hit: 'taskbar', action: 'none' })
-              return
-            }
-            json(res, 200, { ok: true, target: 'desk2', hit: false, area })
-            return
-          }
-          json(res, 200, { ok: true, target: 'desk2', hit: false })
-          return
-        }
-        const action = body.type === 'scroll' ? 'wheel' : body.type
-        const extra = ['-Hwnd', String(point.hwnd), '-Action', action,
-          '-X', String(point.x), '-Y', String(point.y)]
-        if (body.type === 'scroll' && typeof body.deltaY === 'number') {
-          extra.push('-Delta', String(Math.round(body.deltaY)))
-        }
-        if (body.type === 'down') {
-          const win = (surface.layout.windows ?? []).find((w) => w.hwnd === point.hwnd)
-          const spt = desk2PointToScreen(surface.layout, body.x, body.y)
-          if (win && win.client && spt !== null && spt.y >= win.screen.y && spt.y < win.client.y) {
-            session.desk2WinDrag = {
-              hwnd: point.hwnd,
-              dx: spt.x - win.screen.x,
-              dy: spt.y - win.screen.y,
-            }
-            session.desk2Focus = point.hwnd
-            desk2Raise(point.hwnd)
-            json(res, 200, { ok: true, target: 'desk2', hwnd: point.hwnd, titleDrag: true })
-            return
-          }
-          session.desk2Focus = point.hwnd
-          session.desk2Drag = point
-          /* Windows on an inactive desktop cannot be activated (activation would
-             mean switching desktops), so the only visible response to a press is
-             z-order: the window that was clicked is painted last, i.e. on top. */
-          desk2Raise(point.hwnd)
-        }
-        if (body.type === 'up') {
-          session.desk2Drag = undefined
-        }
-        const dres = await send(extra)
-        if (dres.value === null) {
-          json(res, 502, { ok: false, error: dres.error ?? 'input-failed' })
-          return
-        }
-        json(res, 200, { ok: true, target: 'desk2', hwnd: point.hwnd, x: point.x, y: point.y })
-        return
-      }
-    }
-    if (!targetsGuest) {
-      /* No second desktop attached: this endpoint would otherwise call SendInput
-         on the machine the user is sitting at, so their own cursor jumps to
-         whatever they clicked in the picture. Refusing outright is the only honest
-         behaviour; a gate ratio cannot express "don't touch my desktop at all". */
-      if (!cfg.localInputEnabled) {
-        json(res, 409, { ok: false, error: 'local-mirror-readonly' })
-        return
-      }
-      // A press/release pair is a click too: gating only `click` left down/up free
-      // to move the real pointer, which is exactly how the cursor came to "fly".
-      const movement = ['move', 'down', 'up', 'click', 'scroll', 'post'].includes(body.type)
-      if (movement && !session.gateOpen) {
-        json(res, 403, { ok: false, error: 'gate-closed' })
-        return
-      }
-      if (body.type === 'key' && !session.gateOpen) {
-        json(res, 403, { ok: false, error: 'gate-closed' })
-        return
-      }
-    }
-    if (body.source === 'ai') {
-      if (!session.aiEnabled) {
-        json(res, 403, { ok: false, error: 'ai-disabled' })
-        return
-      }
-      if (session.controller !== 'ai') {
-        json(res, 403, { ok: false, error: 'not-controller' })
-        return
-      }
-    }
-    for (const key of ['x', 'y', 'deltaX', 'deltaY']) {
-      if (body[key] !== undefined && (typeof body[key] !== 'number' || !Number.isFinite(body[key]))) {
-        json(res, 400, { ok: false, error: 'bad-request' })
-        return
-      }
-    }
-    if (body.source === 'human') session.controller = 'human'
-    if (typeof body.seq === 'number') session.seq = Math.max(session.seq, Math.floor(body.seq))
-    else session.seq += 1
-    /* A live guest session owns input from now on. Reaching for the host helper
-       here would drive the user's own desktop — including a fullscreen game —
-       with coordinates meant for the second one, so the isolated session is the
-       only target while it is attached. */
-    if (cfg.guestEnabled && guest.state.connected) {
-      const gcmd = guestArgs(body)
-      if (gcmd === null) {
-        json(res, 400, { ok: false, error: 'bad-request' })
-        return
-      }
-      const gres = await guest.command(gcmd)
-      if (!gres.ok) {
-        json(res, 502, { ok: false, error: gres.error ?? 'guest-command-failed', detail: gres.text ?? '' })
-        return
-      }
-      json(res, 200, { ok: true, seq: session.seq, target: 'guest', appliedAt: new Date().toISOString() })
-      return
-    }
-    const outcome = await enqueueInput(inputArgs(body))
-    if (!outcome.ok) {
-      json(res, outcome.error === 'interrupted' ? 409 : 503, { ok: false, error: outcome.error })
-      return
-    }
-    json(res, 200, { ok: true, seq: session.seq, appliedAt: new Date().toISOString() })
-  })
+  const textOut = (text) => [{ type: 'text', text }]
 
-  route('POST', '/dsh-virtual-desktop/maximize', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    if (typeof body.enabled !== 'boolean') {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    const result = await (body.enabled ? startFullscreen() : stopFullscreen().then(() => ({ mode: null })))
-    session.fullscreen.mode = result.mode
-    json(res, 200, { ok: true, mode: result.mode, error: result.error ?? null })
-  })
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_status',
+    description: '查询 DSH 虚拟桌面（本机真子会话桌面）的状态：是否已认证、窗口是否在运行、是否已连上子会话。',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          text: { type: 'string', required: true },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => textOut(value.text),
+    },
+    async execute() {
+      const status = readStatus()
+      const parts = []
+      parts.push(status.authenticated ? '已认证' : '未认证（需要输一次开机密码）')
+      parts.push(status.connected ? '已连接子会话' : status.running ? '窗口在运行但未连上' : '未运行')
+      if (status.childSession) parts.push('子会话 #' + status.childSession)
+      if (status.width) parts.push(status.width + '×' + status.height)
+      parts.push('画质 ' + status.quality + ' / 优先级 ' + status.priority)
+      // f41/功能A：占用情况如实报给 AI（工具没有会话上下文，只能描述不能判定归属）
+      parts.push(status.occupied ? '占用锁：' + (status.ownerConvId || '某个对话') : '占用锁：空闲')
+      // f41/功能C：正在分轮投递上一条自动化命令（双击/多行文本会占几轮，每轮 <=300ms）
+      if (status.busy) parts.push('正在执行上一条自动化命令')
+      return { ok: true, text: parts.join('，') }
+    },
+  })))
 
-  /* Second desktop = the REAL Win+Tab virtual desktop, not a composite of
-     parked windows. tools/vd-launch2.ps1 starts an app hidden, moves it with
-     IVirtualDesktopManagerInternal.MoveViewToDesktop and only then reveals it, so
-     nothing ever appears on the user's desktop; compose.ps1 paints those windows
-     for the panel; tools/vd-input.ps1 drives them with window messages, so the
-     physical mouse and keyboard are never touched. */
-  function runPowerShell(script, extra, limitMs) {
-    return new Promise((resolve) => {
-      const args = psArgs(script, extra)
-      let child
-      try {
-        child = spawn(resolvePsExecutable(cfg.psExecutable), args, {
-          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-        })
-      } catch (error) {
-        resolve({ ok: false, error: String(error?.message ?? error) })
-        return
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_open',
+    description: '打开 DSH 虚拟桌面（本机真子会话桌面）。如果还没认证，会先弹出一次登录框；用户取消则返回 not-authenticated。',
+    parameters: {
+      reason: { type: 'string', description: '打开原因，仅供上下文。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          text: { type: 'string', required: true },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => textOut(value.text),
+    },
+    async execute() {
+      if (!readAuth().authenticated) {
+        const auth = await waitForAuth()
+        if (!auth.authenticated) return { ok: false, text: '用户未认证：登录框被取消或密码未通过，虚拟桌面没有打开。' }
       }
-      let out = ''
-      const timer = setTimeout(() => { try { child.kill() } catch {} }, limitMs ?? 60000)
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => { out += chunk })
-      child.stderr.setEncoding('utf8')
-      child.stderr.on('data', (chunk) => {
-        const text = String(chunk).trim()
-        if (text.length > 0) logLine('desk2 stderr: ' + text.slice(0, 300))
+      // f41/功能A：工具没有会话上下文，所以**不认主也不拒绝**——认主只能由前端
+      // /open 带着 conv 来做，否则会用 "default" 把真正占用它的对话挤成红点。
+      // 但要如实告诉 AI「现在有别的对话占着」，避免它反复调 vd_open 以为能抢过来。
+      const owner = readOwner()
+      const occupiedByOther = ownerActive(owner)
+      if (!dsvdAlive()) {
+        const started = spawnHost()
+        if (!started.ok) return { ok: false, text: '打开失败：' + started.error }
+      }
+      const status = await waitForConnected()
+      if (!status.connected) return { ok: false, text: '窗口已启动但还没连上子会话，检查 ' + STATUS_PATH + '。' }
+      return {
+        ok: true,
+        text: '虚拟桌面已连上子会话' + (status.childSession ? ' #' + status.childSession : '') + '。' +
+          (occupiedByOther ? '（注意：它当前被另一个对话占用，界面上归那个对话管；要释放请在任一对话的设置里点「强制关闭虚拟桌面」。）' : ''),
+      }
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_close',
+    description: '关闭 DSH 虚拟桌面窗口（结束子会话宿主）。',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          text: { type: 'string', required: true },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => textOut(value.text),
+    },
+    async execute() {
+      const stopped = stopHost()
+      // f41/功能A：工具侧关闭也释放占用锁 —— 这是「占用对话被删/找不到」时
+      // AI 侧唯一能解死锁的手段（不需要知道占用者是谁）。
+      const released = releaseOwner('vd_close')
+      const tail = released ? '（已释放占用锁，归 ' + released.conv + '）' : ''
+      return { ok: true, text: (stopped ? '虚拟桌面已关闭。' : '本来就没在运行。') + tail }
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_configure',
+    description: '调节 DSH 虚拟桌面的性能：画质档（high/balanced/smooth）、进程优先级（high/aboveNormal/normal/belowNormal）、窗口模式（window/full）、分辨率。改完会重启宿主生效。',
+    parameters: {
+      quality: { type: 'string', description: 'high | balanced | smooth' },
+      priority: { type: 'string', description: 'high | aboveNormal | normal | belowNormal' },
+      windowMode: { type: 'string', description: 'window（普通窗口）| full（铺满工作区）' },
+      width: { type: 'number', description: '子会话桌面宽度，0 表示跟随当前屏幕' },
+      height: { type: 'number', description: '子会话桌面高度，0 表示跟随当前屏幕' },
+      restart: { type: 'boolean', description: '是否立即重启宿主生效，默认 true' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          text: { type: 'string', required: true },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => textOut(value.text),
+    },
+    async execute(args) {
+      const settings = saveSettings({
+        quality: args.quality,
+        priority: args.priority,
+        windowMode: args.windowMode,
+        width: args.width,
+        height: args.height,
       })
-      child.on('error', (error) => {
-        clearTimeout(timer)
-        resolve({ ok: false, error: String(error?.message ?? error) })
-      })
-      child.on('exit', (code) => {
-        clearTimeout(timer)
-        const line = out.split('\n').map((s) => s.trim())
-          .filter((s) => s.startsWith('{')).pop()
-        let parsed = null
-        if (line !== undefined) {
-          try { parsed = JSON.parse(line) } catch {}
+      const shouldRestart = args.restart !== false && dsvdAlive()
+      if (shouldRestart) {
+        stopHost()
+        await new Promise((r) => setTimeout(r, 800))
+        spawnHost()
+        await waitForConnected()
+      }
+      return {
+        ok: true,
+        text: '设置已保存：画质 ' + settings.quality + '，优先级 ' + settings.priority + '，窗口模式 ' + settings.windowMode +
+          (shouldRestart ? '，宿主已重启。' : '，下次打开生效。'),
+      }
+    },
+  })))
+
+  /* ---------------------------------- f41/功能C：子会话自动化工具集
+     6 个工具全部走同一条链路：写 %TEMP%\vd\vd-cmd.json →（宿主 Poll 200ms 消费）
+     → dsvd_input 管道 → guestkey.exe 在**子会话内** SendInput → vd-result.json 回执。
+     注入只发生在隔离的虚拟桌面子会话里：用户真实桌面的焦点、鼠标、键盘都不动，
+     所以描述文案统一明确这一点（避免模型以为自己在操作用户本人的电脑）。 */
+
+  const vdOutput = {
+    schema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean', required: true },
+        text: { type: 'string', required: true },
+        path: { type: 'string' },
+        width: { type: 'number' },
+        height: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+    render: (_args, value) => textOut(value.text),
+  }
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_screen',
+    description: '截取 DSH 虚拟桌面（隔离的虚拟桌面子会话）的当前画面，保存为 JPEG 并返回文件绝对路径与分辨率。桌面是独立的隔离子会话，看不到也不会影响用户真实电脑上的窗口。看完截图后用 vd_click / vd_move / vd_scroll 按同一套像素坐标操作它。',
+    parameters: {},
+    output: vdOutput,
+    async execute() {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      return serialize(async () => {
+        const out = await sendCommand('cap', {})
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        const result = out.result ?? {}
+        // P1：坐标域 = **桌面**分辨率（dw/dh），不是截图尺寸（w/h）。小屏只有 320×180
+        // 缩略图，若按截图宽度换算坐标，点正中会落到桌面最左 1/6 —— 这里必须分开报。
+        const deskW = Number(result.dw ?? result.w ?? 0)
+        const deskH = Number(result.dh ?? result.h ?? 0)
+        const imgW = Number(result.w ?? 0)
+        const imgH = Number(result.h ?? 0)
+        const path = String(result.path ?? CAP_PATH)
+        const scaled = imgW > 0 && deskW > 0 && (imgW !== deskW || imgH !== deskH)
+        return {
+          ok: true,
+          path,
+          width: deskW,
+          height: deskH,
+          text: '已截取虚拟桌面画面：' + path + '（图像 ' + imgW + '×' + imgH + '，桌面 ' + deskW + '×' + deskH + '）。' +
+            (scaled
+              ? '注意：这张图是桌面 ' + deskW + '×' + deskH + ' 的**缩放预览**（小屏下只有 ' + imgW + '×' + imgH + '）；' +
+                '坐标一律按桌面像素算，图上量到的位置要换算：child_x = img_x × ' + deskW + ' / ' + imgW +
+                '，child_y = img_y × ' + deskH + ' / ' + imgH + '。'
+              : '图与桌面同尺寸，直接用图上的像素坐标即可。') +
+            '坐标系原点在桌面左上角，x 向右、y 向下，取值范围 0..' + Math.max(0, deskW - 1) + ' / 0..' + Math.max(0, deskH - 1) + '。' +
+            'vd_click / vd_move / vd_scroll 接收的就是这套**桌面像素**。',
         }
-        resolve({ ok: code === 0 && parsed !== null, code, value: parsed, raw: out.trim().slice(-400) })
       })
-    })
-  }
+    },
+  })))
 
-  /* Desktop icons are shell objects, not windows: the list view keeps their
-     rectangles and file names inside explorer.exe, so they are read by
-     tools/desk2-icons.ps1 and cached. Refreshed on demand, at most every 20 s —
-     the panel only needs them when a click lands outside every window. */
-  const iconCache = { at: 0, items: [], busy: null }
-
-  async function desk2Icons(force) {
-    // The hand-painted surface is retired; its script is gone, so do not try to
-    // run it just because an old code path asked for icon rectangles.
-    if (desk2Surface().active !== true) return []
-    const now = Date.now()
-    if (!force && iconCache.items.length > 0 && now - iconCache.at < 20000) return iconCache.items
-    if (iconCache.busy !== null) return iconCache.items
-    iconCache.busy = runPowerShell('tools/desk2-icons.ps1', [], 40000)
-      .then((result) => {
-        if (result?.value?.ok === true && Array.isArray(result.value.items)) {
-          iconCache.items = result.value.items
-          iconCache.at = Date.now()
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_click',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的一次点击：先移动光标到 x,y 再按下抬起。支持左键/右键/中键/双击。操作发生在隔离桌面内部，用户真实电脑的鼠标指针和前台窗口完全不受影响。',
+    parameters: {
+      x: { type: 'number', description: '目标点 x（子会话桌面像素 0..width-1，width 取 vd_screen 的返回值）' },
+      y: { type: 'number', description: '目标点 y（子会话桌面像素 0..height-1，height 取 vd_screen 的返回值）' },
+      button: { type: 'string', description: 'left（默认）| right | middle | double（双击左键）' },
+      count: { type: 'number', description: '点击次数 1~3，默认 1；双击也可以直接传 button=double' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const x = readCoord(args.x)
+      const y = readCoord(args.y)
+      if (x === null) return { ok: false, text: 'vd_click 的 x 必须是数字（子会话桌面像素坐标）。' }
+      if (y === null) return { ok: false, text: 'vd_click 的 y 必须是数字（子会话桌面像素坐标）。' }
+      const button = String(args.button ?? 'left').trim().toLowerCase()
+      let count = Number.isFinite(Number(args.count)) ? Math.round(Number(args.count)) : 1
+      if (count < 1) count = 1
+      if (count > 3) count = 3
+      if (!['left', 'right', 'middle', 'double'].includes(button)) {
+        return { ok: false, text: 'vd_click 的 button 只接受 left / right / middle / double。' }
+      }
+      return serialize(async () => {
+        const out = await sendCommand('click', { x, y, button, count })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        const label = button === 'double' ? '双击左键' : ('button=' + button)
+        return {
+          ok: true,
+          text: '已在虚拟桌面里对 (' + x + ',' + y + ') 执行 ' + label + (count > 1 ? ' ×' + count : '') + '。真实电脑的鼠标没有被移动。',
         }
-        return iconCache.items
       })
-      .catch(() => iconCache.items)
-      .finally(() => { iconCache.busy = null })
-    await iconCache.busy
-    return iconCache.items
-  }
+    },
+  })))
 
-  function desk2PointToScreen(layout, nx, ny) {
-    if (!layout) return null
-    const cx = nx * layout.canvas.w
-    const cy = ny * layout.canvas.h
-    const scale = layout.scale || 1
-    return { x: (cx - (layout.offset?.x ?? 0)) / scale, y: (cy - (layout.offset?.y ?? 0)) / scale }
-  }
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_move',
+    description: '把 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的光标移动到 x,y，不点击。用于悬停展开菜单、拖拽起点。光标只在那台隔离桌面里移动，用户真实电脑的鼠标指针不动。',
+    parameters: {
+      x: { type: 'number', description: '目标点 x（子会话桌面像素）' },
+      y: { type: 'number', description: '目标点 y（子会话桌面像素）' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const x = readCoord(args.x)
+      const y = readCoord(args.y)
+      if (x === null || y === null) return { ok: false, text: 'vd_move 的 x / y 必须是数字（子会话桌面像素坐标）。' }
+      return serialize(async () => {
+        const out = await sendCommand('move', { x, y })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        return { ok: true, text: '虚拟桌面里的光标已移到 (' + x + ',' + y + ')。真实电脑的鼠标没有被移动。' }
+      })
+    },
+  })))
 
-  function desk2IconAt(items, layout, nx, ny) {
-    const pt = desk2PointToScreen(layout, nx, ny)
-    if (pt === null) return null
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const it = items[i]
-      if (pt.x < it.x || pt.y < it.y) continue
-      if (pt.x > it.x + it.w || pt.y > it.y + it.h) continue
-      return it
-    }
-    return null
-  }
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_scroll',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里滚动滚轮：光标先移到 x,y，再按 delta 格数滚动（正数向上、负数向下）。只滚动隔离桌面里的内容，不影响用户真实电脑。',
+    parameters: {
+      x: { type: 'number', description: '滚轮位置 x（子会话桌面像素）' },
+      y: { type: 'number', description: '滚轮位置 y（子会话桌面像素）' },
+      delta: { type: 'number', description: '滚轮格数：正数向上滚，负数向下滚（-3 = 向下 3 格）' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const x = readCoord(args.x)
+      const y = readCoord(args.y)
+      const delta = Number(args.delta)
+      if (x === null || y === null) return { ok: false, text: 'vd_scroll 的 x / y 必须是数字（子会话桌面像素坐标）。' }
+      if (!Number.isFinite(delta) || Math.round(delta) === 0) return { ok: false, text: 'vd_scroll 的 delta 必须是非零数字（正=向上，负=向下，单位=滚轮格）。' }
+      return serialize(async () => {
+        const out = await sendCommand('scroll', { x, y, delta: Math.round(delta) })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        return { ok: true, text: '已在虚拟桌面 (' + x + ',' + y + ') 向' + (delta > 0 ? '上' : '下') + '滚动 ' + Math.abs(Math.round(delta)) + ' 格。' }
+      })
+    },
+  })))
 
-  function desk2AreaAt(layout, nx, ny) {
-    const pt = desk2PointToScreen(layout, nx, ny)
-    if (pt === null) return 'wallpaper'
-    const tray = layout?.layers?.taskbar
-    if (tray && pt.y >= tray.y && pt.x >= tray.x && pt.x <= tray.x + tray.w) return 'taskbar'
-    return 'wallpaper'
-  }
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_type',
+    description: '向 DSH 虚拟桌面（隔离的虚拟桌面子会话）当前焦点窗口输入文本（支持中文/emoji，按 Unicode 逐字符注入）。文本里的换行会被拆成回车键。输入只进隔离桌面，用户真实电脑的键盘和当前输入框都不受影响。',
+    parameters: {
+      text: { type: 'string', description: '要输入的文本；\\n 会变成 Enter 键' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const text = typeof args.text === 'string' ? args.text : String(args.text ?? '')
+      if (!text) return { ok: false, text: 'vd_type 需要非空的 text。' }
+      // 队列文件是 JSON，单个命令 256KB 以内（宿主也会再兜一层），超出直接拒绝更清楚
+      if (text.length > 4000) return { ok: false, text: 'vd_type 的文本太长（上限 4000 字符），请分段调用。' }
+      return serialize(async () => {
+        const out = await sendCommand('type', { text })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        const lines = text.split(/\r\n|\r|\n/).length
+        return {
+          ok: true,
+          text: '已在虚拟桌面里输入 ' + text.length + ' 个字符' + (lines > 1 ? '（含 ' + (lines - 1) + ' 个换行 → Enter）' : '') + '。真实电脑的键盘没有被注入。',
+        }
+      })
+    },
+  })))
 
-  /* The bar under the picture is drawn by compose.ps1 from state.json (Windows
-     only has one taskbar for the whole session, so the real Shell_TrayWnd shows
-     desktop 1's buttons). Its buttons map back to the window they represent. */
-  function desk2TaskbarItemAt(layout, nx, ny) {
-    const pt = desk2PointToScreen(layout, nx, ny)
-    if (pt === null) return null
-    const items = layout?.layers?.taskbar?.items
-    if (!Array.isArray(items)) return null
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const it = items[i]
-      if (pt.x < it.screen.x || pt.y < it.screen.y) continue
-      if (pt.x > it.screen.x + it.screen.w || pt.y > it.screen.y + it.screen.h) continue
-      return it
-    }
-    return null
-  }
-
-  /* state.json order is z-order: compose paints it in array order and marks the
-     last entry as the focused window, so raising a window is "move it last".
-     A detached desktop has no state file: there the window is raised for real,
-     inside its own desktop, with SWP_NOACTIVATE. */
-  function desk2Raise(hwnd) {
-    if (desk2Surface().object) {
-      runPowerShell('tools/vd-input.ps1', ['-Hwnd', String(hwnd), '-Action', 'raise', '-DesktopName', cfg.desktopObjectName], 15000).catch(() => {})
-      return true
-    }
-    const file = join(tmpdir(), 'dsh-vd-compose', 'state.json')
-    try {
-      const state = JSON.parse(readFileSync(file, 'utf8'))
-      if (!Array.isArray(state.windows)) return false
-      const index = state.windows.findIndex((w) => Number(w.hwnd) === Number(hwnd))
-      if (index < 0) return false
-      const [entry] = state.windows.splice(index, 1)
-      state.windows.push(entry)
-      writeFileSync(file, JSON.stringify(state))
-      return true
-    } catch { return false }
-  }
-
-  /* Launching goes through state.json (virtual desktop 2) or straight into the
-     detached desktop object, depending on which surface is live. */
-  function launchScriptFor(surface) {
-    return surface?.object ? 'tools/deskobj-run.ps1' : 'tools/desk2-run.ps1'
-  }
-
-  function launchOnDesk2(target, label) {
-    if (desk2Surface().active !== true) {
-      logLine('desk2 icon launch skipped (desktop object retired): ' + (label ?? target))
-      return
-    }
-    logLine('desk2 icon launch: ' + (label ?? target))
-    const script = launchScriptFor(desk2Surface())
-    runPowerShell(script, ['-App', target], 150000)
-      .then((r) => { if (r?.value?.ok !== true) logLine('desk2 icon launch failed: ' + String(r?.raw ?? '').slice(-200)) })
-      .catch((error) => logLine('desk2 icon launch error: ' + String(error?.message ?? error)))
-  }
-
-  route('POST', '/dsh-virtual-desktop/desk2/launch', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    if (typeof body.app !== 'string' || body.app.trim() === '') {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    const extra = ['-App', body.app.trim()]
-    if (typeof body.args === 'string' && body.args.trim() !== '') extra.push('-AppArgs', body.args)
-    if (Number.isInteger(body.desktop) && body.desktop >= 1 && body.desktop <= 9) {
-      extra.push('-Desktop', String(body.desktop))
-    }
-    logLine('desk2 launch: ' + body.app)
-    const surface = desk2Surface()
-    // Both launch helpers were part of the retired hand-painted desktop and are
-    // deleted from tools/. Answer clearly instead of spawning a missing script.
-    if (surface.active !== true) {
-      json(res, 409, { ok: false, error: 'desktop-retired' })
-      return
-    }
-    const script = launchScriptFor(surface)
-    // desk2-run.ps1 diffs the top-level window list instead of trusting the
-    // spawned pid, because packaged apps (notepad / mspaint / settings) hand
-    // their window to another process. deskobj-run.ps1 does the same inside a
-    // detached desktop, where packaged apps cannot run at all (they are
-    // activated by the shell, which lives on the user's desktop).
-    const result = await runPowerShell(script, extra, 120000)
-    if (result.value === null) {
-      json(res, 502, { ok: false, error: result.error ?? 'launch-failed', raw: result.raw })
-      return
-    }
-    const moved = Array.isArray(result.value.moved) ? result.value.moved
-      : (Array.isArray(result.value.windows) ? result.value.windows : [])
-    const first = moved[0] ?? null
-    const normalized = {
-      ok: result.value.ok === true,
-      pid: first ? first.pid : result.value.starterPid ?? result.value.pid ?? null,
-      hwnd: result.value.hwnd ?? (first ? first.hwnd : null),
-      title: result.value.title ?? (first ? first.title : null),
-      windows: moved,
-      raw: result.value,
-    }
-    session.desk2 = { ...normalized, at: Date.now() }
-    json(res, 200, normalized)
-  })
-
-  route('POST', '/dsh-virtual-desktop/desk2/input', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    const actions = ['click', 'move', 'down', 'up', 'type', 'key', 'wheel']
-    if (!actions.includes(body.action)) {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    const hwnd = Number.isInteger(body.hwnd) ? body.hwnd : (session.desk2?.hwnd ?? null)
-    if (hwnd === null) {
-      json(res, 409, { ok: false, error: 'no-desk2-window' })
-      return
-    }
-    const extra = ['-Hwnd', String(hwnd), '-Action', body.action]
-    if (desk2Surface().object) extra.push('-DesktopName', cfg.desktopObjectName)
-    for (const key of ['x', 'y']) {
-      if (Number.isInteger(body[key])) extra.push('-' + key.toUpperCase(), String(body[key]))
-    }
-    if (typeof body.text === 'string') extra.push('-Text', body.text)
-    if (typeof body.key === 'string') extra.push('-Key', body.key)
-    if (typeof body.button === 'string') extra.push('-Button', body.button)
-    if (desk2Surface().object) extra.push('-DesktopName', cfg.desktopObjectName)
-    const result = await runPowerShell('tools/vd-input.ps1', extra, 30000)
-    if (result.value === null) {
-      json(res, 502, { ok: false, error: result.error ?? 'input-failed', raw: result.raw })
-      return
-    }
-    json(res, 200, { ...result.value })
-  })
-
-  route('GET', '/dsh-virtual-desktop/desk2/state', async (req, res) => {
-    const stateFile = join(tmpdir(), 'dsh-vd-compose', 'state.json')
-    let state = null
-    try {
-      state = JSON.parse(readFileSync(stateFile, 'utf8'))
-    } catch {}
-    json(res, 200, { ok: true, last: session.desk2, state })
-  })
-
-  // Real virtual-desktop switch: enter = create + switch to a fresh desktop;
-  // leave = walk back to the desktop DSH lives on. Verified by the helper.
-  route('POST', '/dsh-virtual-desktop/vd', async (req, res) => {
-    const body = await readBody(req, cfg.maxBodyBytes)
-    if (body.action !== 'enter' && body.action !== 'leave') {
-      json(res, 400, { ok: false, error: 'bad-request' })
-      return
-    }
-    const result = await runVd(body.action)
-    json(res, 200, { ok: result.ok === true, action: body.action, error: result.error ?? null })
-  })
-  }
-
-  /* ---------------------------------------------------- effect / cleanup */
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_hotkey',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里按一个组合键，例如 "ctrl+shift+esc"、"win"、"alt+f4"、"ctrl+a"。按下顺序发送、抬起顺序相反，不会把修饰键卡住。组合键只作用于隔离桌面，用户真实电脑的快捷键不会被触发。',
+    parameters: {
+      keys: { type: 'string', description: '组合键，用 + 连接，如 ctrl+shift+esc / alt+f4 / win+r / ctrl+a' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const keys = typeof args.keys === 'string' ? args.keys.trim() : ''
+      if (!keys) return { ok: false, text: 'vd_hotkey 需要 keys，例如 "ctrl+shift+esc"。' }
+      if (keys.length > 80) return { ok: false, text: 'vd_hotkey 的 keys 太长，最多 80 字符。' }
+      return serialize(async () => {
+        const out = await sendCommand('hotkey', { keys })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        return { ok: true, text: '已在虚拟桌面里按下 ' + keys + '（抬起顺序相反）。真实电脑没有收到这个快捷键。' }
+      })
+    },
+  })))
 
   ctx.effect(() => {
-    // Registration itself is an effect: unloading removes tools and routes
-    // through the single serial disposer below, never concurrently.
-    registerTools()
-    registerRoutes()
-    if (cfg.captureIdleMs > 0) {
-      const watchdog = setInterval(() => {
-        if (session.capture.child !== null && Date.now() - session.capture.lastHit > cfg.captureIdleMs) {
-          stopCapture()
-        }
-      }, Math.max(1000, Math.floor(cfg.captureIdleMs / 2)))
-      session.watchdog = watchdog
+    return () => {
+      for (const dispose of disposers.splice(0)) {
+        try { dispose() } catch {}
+      }
     }
-
-    // The guest listener comes up with the plugin, before any session exists, so
-    // a sandbox or VM that boots later can attach without touching this file
-    // again. Availability is probed once, asynchronously, and never blocks load.
-    if (cfg.guestEnabled) guest.ensureListening()
-    /* A real second display of this session: plug it in immediately, so the
-       panel has something to show the moment it opens. */
-    if (cfg.backend === 'monitor' && cfg.monitorLaunchOnStart) startMonitorBackend()
-    if (cfg.guestEnabled && cfg.backend === 'sandbox') {
-      // `status` first: it is the probe that reports a sandbox that is already
-      // running (started before this DSH process), which is what keeps the
-      // connection gate open. `check` then reports whether the feature exists.
-      guest.backendStatus()
-        .then(() => guest.backendCheck())
-        .then((r) => {
-          session.guestCheck = r
-          session.sandboxInstalled = r && r.sandboxInstalled === true
-        })
-        .catch(() => {})
-
-      /* The gate has to follow reality: a sandbox closed from its own window, or
-         started outside DSH, would otherwise leave sandboxRunning stale forever.
-         Each probe costs a PowerShell spawn, so this is deliberately not a
-         permanent heartbeat: it runs only while the panel is actually being
-         looked at (something hit /frame or /stream recently) or while a session
-         is expected to exist. A closed panel therefore costs nothing. */
-      let probing = false
-      session.guestProbe = setInterval(() => {
-        if (probing || guest.state.connected) return
-        // Pointless — and needlessly expensive — when the machine cannot have a
-        // sandbox at all: the enable step has not been done, so there is nothing
-        // to discover. Probing therefore waits for `check` to say the binaries
-        // exist, which also keeps the idle plugin at zero process spawns.
-        if (guest.state.sandboxInstalled !== true && session.sandboxInstalled !== true) return
-        const panelVisible = Date.now() - session.capture.lastHit < Math.max(20000, cfg.captureIdleMs)
-        if (!panelVisible && !guest.state.sandboxRunning) return
-        probing = true
-        guest.backendStatus().catch(() => {}).then(() => { probing = false })
-      }, 12000)
-    }
-
-    // One disposer owns every ordered stop: no concurrent async teardown can
-    // leave a PowerShell helper alive or kill it after the routes are gone.
-    return async () => {
-      session.disposed = true
-      clearInterval(session.watchdog)
-      clearInterval(session.guestProbe)
-      interrupt('dispose', session.seq)
-      try { await session.inputChain } catch {}
-      stopMonitorBackend()
-      guest.dispose()
-      await stopFullscreen()
-      await stopCapture()
-      for (const item of disposers.splice(0)) disposeOne(item)
-    }
-  }, 'dsh-virtual-desktop: control plane and local helpers')
+  }, 'dsh-virtual-desktop: native child-session host')
 }
+
+
+

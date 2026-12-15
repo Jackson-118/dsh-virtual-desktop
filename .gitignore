@@ -6,3 +6,20 @@ coverage/
 *.log
 *.tgz
 .DS_Store
+
+# 本机历史编译产物 / 备份（当前部署与标准工具保留在 tools/ 根下）
+tools/dsvd_*.exe
+tools/dsvd_*.cs
+tools/*.bak
+tools/*.bak2
+tools/*.old.bak*
+tools/*.lnk
+tools/12
+tools/click
+tools/build-fixes-51*.cmd
+tools/build-fixes-f41.cmd
+tools/build-fixes-f43.cmd
+tools/build-fixes-f45.cmd
+tools/build-fixes-f52.cmd
+tools/build-fixes-f53.cmd
+tools/launch_session.*
