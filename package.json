@@ -36,6 +36,7 @@
     "cordis.patch.yml",
     "tools/dsvd.exe",
     "tools/dsvd.cs",
+    "tools/assets/cursors/*.cur",
     "tools/dsh.ico",
     "tools/guestkey.exe",
     "tools/guestkey.cs",

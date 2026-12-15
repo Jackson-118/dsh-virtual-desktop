@@ -199,6 +199,13 @@ static class P
     // update/restart gap or a slow spawn resets the debounce instead of killing
     // the host; a single failed sample never triggers anything.
     static int dshGoneSince;
+    // f56（用户 bug：虚拟桌面里 Edge 打不开 / 刚开的 Edge 被清理）：f55 把 KILLAPPS 前移到
+    // 「首次检测 DSH 消失」那一帧，DSH 重启/更新时进程名短暂为空也会立刻误杀子会话应用。
+    // 这里加一道 400ms（2 个 Poll 帧）确认：首次消失只 arm，不再立刻清理；下一轮仍是 gone
+    // 且 >=400ms 才真正发 KILLAPPS。DSH 在窗口内回来则整段取消，旧应用保留。
+    // 真正的退出（用户关 DSH 再进）远大于 400ms，f55 的残留修复完全保留。
+    static bool dshKillArmed;
+    const int DshKillConfirmMs = 400;
     // f41-fix (user bug: "DSH 退出后大窗还残留约 4 秒"): DSH 进程消失的那一刻，
     // 宿主的所有可见层（form + overlay 圆点 + 快照/peek 层）立刻隐藏，进程本身
     // 仍在后台静默等满 4s 防抖再退出（防抖时长不动，见 OwnerExitWatchdog）。
@@ -686,7 +693,7 @@ static class P
         // f53/问题2：big+设置开着冷启动时，不 SW_HIDE（原问题复现 + §16.8 D2 断连风险），
         // 也不压到 DSH 之后（用户已否定），改为抬到 DSH 之上、保持可见。
         // 此时 Mode 已是 "big"（suspended 只在 big 为真；mini 走 EnterMini 不经这里）。
-        form.Shown += (s, e) => { if (PreparedHidden) { form.Opacity = 0.01; form.ShowInTaskbar = false; ParkPrepared(); } else if (suspended) { RaiseBigAboveOwner(); HideOverlay(); } };
+        form.Shown += (s, e) => { if (PreparedHidden) { form.Opacity = 0.01; form.ShowInTaskbar = false; ParkPrepared(); } else if (suspended) { ParkBigBehindOwner(); HideOverlay(); } };
         if (bootMini) EnterMini(true);
         ax.CreateControl();
         if (!miniReady) ParkRdpSurface();
@@ -1218,21 +1225,21 @@ static class P
                 if (changed && form.IsHandleCreated) SuspendRect = form.Bounds;
                 // f52/A6：冷启动(big+设置开着)时窗口可能已被 Shown/EnterBig 的旧 SW_HIDE 藏掉，
                 // 原来只看 IsWindowVisible 会把这条纠正路挡死。补 (Visible && !bigOwnerHidden)
-                // 让「本该可见」的大窗即便当前被藏也进来，走 RaiseBigAboveOwner 幂等抬序收敛。
+                // 让「本该可见」的大窗即便当前被藏也进来，走 ParkBigBehindOwner 幂等压序收敛。
                 if (form.IsHandleCreated && (IsWindowVisible(form.Handle) || (Visible && !bigOwnerHidden)))
                 {
-                    // f53/问题2：大窗(窗口模式)打开设置时既不 SW_HIDE（用户嫌突兀 + §16.8 D2
-                    // 断连风险），也不压到 DSH 之后（f52 方向被用户否定：DSH 最大化时等于看不见）。
-                    // 改为把大窗抬到 DSH 主窗之上，用户始终能看到虚拟桌面内容；设置卡片被遮住
-                    // 的那部分由用户自己拖开大窗（用户已确认接受这个取舍）。
+                    // f56/问题2（用户澄清）：大窗(窗口模式)打开设置时既不 SW_HIDE（任务栏按钮
+                    // 要保留 + §16.8 D2 断连风险），也不抬到 DSH 之上（f53 方向被用户否定：
+                    // 会盖住设置面板）。改为把大窗压到 DSH 主窗正后方，保持 visible +
+                    // Opacity=1 + 任务栏可见，由用户从任务栏点回来（不抢焦点）。
                     if (PreparedHidden) ParkPrepared();
                     // f52/A6：启动段 form.Opacity=0.01 是无条件设的；big+设置开着重启宿主这条路径
                     // 没人复位 Opacity（不走 RestorePrepared / EnterBig 的 parked 复位），必须在此复位，
                     // 否则大窗 RDP 不断连了但停在 1% 不透明度——用户看不见窗口（原症状换形式复现）。
-                    else { if (form.Opacity < 0.9) form.Opacity = 1; RaiseBigAboveOwner(); }
+                    else { if (form.Opacity < 0.9) form.Opacity = 1; ParkBigBehindOwner(); }
                     HideOverlay();
                 }
-                if (changed) W_("big suspended by ui (raised above DSH, visible) opacity=" + form.Opacity);
+                if (changed) W_("big suspended by ui (parked behind DSH, visible) opacity=" + form.Opacity);
                 return;
             }
             if (!suspended) return;
@@ -1242,9 +1249,10 @@ static class P
             {
                 // f52/问题A：big 模式打开设置时窗口从未离开原位（也不压序），关设置时
                 // 无需再按 SuspendRect 摆位置（那是旧 SW_HIDE 方案的还原动作）。
-                // f53/问题2：只把大窗保持/回到 DSH 之上，且不抢焦点 —— 用户这时多半还在
-                // DSH 里（刚关掉设置），Activate 过去会把焦点从 DSH 抢走。FocusRdp() 自己
-                // 有「前台不是大窗就直接 return」的守卫，所以这里调用是安全的。
+                // f56/问题2：关掉设置时用 RaiseBig(false) 把大窗从 DSH 后方抬回普通层最前，
+                // 不抢焦点（no-activate）—— 用户这时多半还在 DSH 里（刚关掉设置），
+                // Activate 过去会把焦点从 DSH 抢走。FocusRdp() 自己有「前台不是大窗就
+                // 直接 return」的守卫，所以这里调用是安全的。
                 if (Mode != "big" && SuspendRect.Width > 100)
                     SetWindowPos(form.Handle, IntPtr.Zero, SuspendRect.X, SuspendRect.Y, SuspendRect.Width, SuspendRect.Height, SWP_NOZORDER | SWP_NOACTIVATE);
                 if (Mode == "mini")
@@ -1252,7 +1260,7 @@ static class P
                     if (ownerAutoHidden) { W_("resumed by ui (owner hidden)"); return; }
                     ShowWindow(form.Handle, SW_SHOWNOACTIVATE); EnsureOverlay(); RaiseMini();
                 }
-                else { form.Opacity = 1; RaiseBigAboveOwner(); FocusRdp(); }
+                else { form.Opacity = 1; RaiseBig(false); FocusRdp(); }
                 W_("resumed by ui");
             }
         }
@@ -2154,6 +2162,13 @@ static class P
                 try { RestoreAfterOwnerGone(); } catch { }
                 W_("dsh back: restored before exit");
             }
+            if (dshKillArmed)
+            {
+                // f56 只读诊断 + 误触发收紧：DSH 在 400ms 确认窗口内回来 = 进程名抖动，
+                // 绝不发 KILLAPPS（用户刚打开的应用不会被误杀）。
+                dshKillArmed = false;
+                W_("dsh back within kill-confirm window: KILLAPPS cancelled");
+            }
             dshGoneSince = 0;
             return;
         }
@@ -2161,6 +2176,7 @@ static class P
         if (dshGoneSince == 0)
         {
             dshGoneSince = now;
+            dshKillArmed = true;
             W_("dsh process gone, self-exit armed (4s)");
             // f41-fix: the 4s debounce is kept for the PROCESS exit (it protects a
             // short DSH restart gap from a false kill), but the user must never
@@ -2172,17 +2188,33 @@ static class P
             try { HideForOwnerGone(); }
             catch (Exception e) { W_("dsh gone: instant hide failed " + e.Message); }
             W_("dsh gone: hide immediately (still armed 4s)");
-            // f55（用户 bug：退出 DSH 再进 DSH，虚拟桌面里上一轮打开的应用还开着）：
-            // 旧逻辑只在 4s 到期出口调用 KillChildSessionApps()。若 DSH 在 4s 内回来，
-            // 上面的 dsh-back 恢复分支会直接 return，KILLAPPS 永远不发 —— 重开虚拟桌面
-            // 就看到旧应用。现在改为「确认 DSH 消失的第一帧」就清理子会话应用；4s 防抖
-            // 仍只管宿主进程何时退出，不影响应用清理。幂等：KILLAPPS 重复执行也安全，
-            // 4s 出口下面不再重复调用。
-            KillChildSessionApps();
+            // f56（用户 bug：虚拟桌面里 Edge 打不开 / 刚开的 Edge 被清理）：
+            // f55 把 KILLAPPS 放在这里（首次检测 DSH 消失的那一帧）。DSH 更新/重启时
+            // 进程名短暂消失也会命中，刚打开的子会话应用被误杀。现在这里只 arm，
+            // 下一帧 < KillConfirmMs(400ms) 内 DSH 回来则整段取消（见上面 dshRunning 分支），
+            // 确认仍不在才在下方发 KILLAPPS。f55「退出再进无残留」的修复语义不变：
+            // 真实退出远大于 400ms，照样在宿主自退前清理；4s 防抖只管进程何时退出。
+            W_("dsh gone: KILLAPPS armed, confirm in " + DshKillConfirmMs + "ms");
             return;
         }
-        if (now - dshGoneSince < 4000) return;
+        int goneMs = now - dshGoneSince;
+        // f56：400ms 双帧确认（Poll 200ms 一帧）——DSH 进程名抖动不会误杀子会话应用。
+        // 只在确认仍不在时清理一次；dshKillArmed 保证幂等，DSH 回来会清掉它。
+        if (dshKillArmed && goneMs >= DshKillConfirmMs)
+        {
+            dshKillArmed = false;
+            W_("dsh gone confirmed " + goneMs + "ms: killing child session apps (reason=dsh-gone-confirmed)");
+            KillChildSessionApps();
+        }
+        if (goneMs < 4000) return;
         dshGoneSince = 0;
+        // f56 safety net：极端情况下 Poll 卡住导致 400ms 分支没跑到，自退前兜底清一次。
+        if (dshKillArmed)
+        {
+            dshKillArmed = false;
+            W_("dsh gone >4s: fallback KILLAPPS (reason=exit-fallback)");
+            KillChildSessionApps();
+        }
         W_("dsh gone >4s: host self-exit");
         try { Status(false, 0, "dsh-gone"); } catch { }   // final status.json: visible:false
         try { CancelAnimation(); } catch { }
@@ -2197,7 +2229,7 @@ static class P
             if (File.Exists(dotFlag)) File.Delete(dotFlag);   // dot marker is meaningless without DSH
         }
         catch { }
-        // f55：KILLAPPS 已在首次检测到 DSH 消失时执行（见上方 dshGoneSince==0 分支），
+        // f56：KILLAPPS 已在 400ms 确认分支（或本函数上面的兜底）执行过，
         // 这里只做 Disconnect + Exit，不再重复清理。
         try
         {
@@ -2210,14 +2242,35 @@ static class P
 
     /// <summary>
     /// f43：真正退出前经 dsvd_input 管道让子会话的 guestkey 结束所有用户应用。
-    /// 只在 OwnerExitWatchdog 的 4s 到期出口调用；f41-fix 的「即刻隐窗但 4s 可逆」阶段绝不调用
-    ///（DSH 在 4s 内回来时不能误杀子会话应用）。
+    /// f56：由 OwnerExitWatchdog 的「400ms 双帧确认」分支调用（真实退出仍会走到），
+    /// 4s 出口仅作极端兜底；DSH 在 400ms 内回来时取消，不误杀子会话应用。
     /// 一次连接，Connect(200) + Task.Wait(500)（合计约 500ms 上限），不无限阻塞 UI 线程；
     /// 任何异常/超时都只记日志，随后照常 Disconnect + Exit，绝不把宿主卡在退出路径。
     /// </summary>
     static void KillChildSessionApps()
     {
         W_("dsh gone: killing child session apps...");
+        // f56 只读诊断（不改判定链、不注入）：发出 KILLAPPS 前记录 msedge 等用户进程的
+        // pid/会话/标题，便于真机确认「是退出清理杀掉 Edge」还是「Edge 根本没启动起来」。
+        // 只 Process.GetProcessesByName + 读属性，不 Kill、不写注册表、不碰真实桌面。
+        try
+        {
+            Process[] edges = Process.GetProcessesByName("msedge");
+            for (int i = 0; i < edges.Length; i++)
+            {
+                Process ep = edges[i];
+                try
+                {
+                    W_("killapps diag: msedge pid=" + ep.Id + " session=" + ep.SessionId
+                       + " title=" + (ep.MainWindowTitle ?? "") + " hwnd=" + ep.MainWindowHandle.ToInt64().ToString("X"));
+                }
+                catch { }
+                finally { try { ep.Dispose(); } catch { } }
+            }
+            W_("killapps diag: msedge count=" + edges.Length + " consoleSession="
+               + Process.GetCurrentProcess().SessionId);
+        }
+        catch (Exception e) { W_("killapps diag failed " + e.GetType().Name); }
         const int AckTimeoutMs = 500;
         bool acked = false;
         int killed = -1;
@@ -4554,26 +4607,25 @@ static class P
         catch { }
     }
 
-    /// <summary>f53/问题2：大窗(窗口模式)打开设置时把大窗抬到 DSH 主窗**之上**（不抢焦点、
-    /// 不留在 TopMost band），而不是压到 DSH 之后。
-    /// f52 的 PushBigBehindOwner 方向被用户明确否定：DSH 最大化时「压到后面」等于看不见，
-    /// 用户原话是「它会一直跑到 DSH 后面去，就是跑到它后面那一层了」。现在大窗留在用户
-    /// 面前、能看到虚拟桌面内容，设置卡片被遮住的部分由用户自己拖开（用户已确认接受）。
-    /// 抬序手法与 RaiseBig(false)（≈4497-4503）完全相同：短暂 HWND_TOPMOST 再立刻
-    /// HWND_NOTOPMOST，两次之间没有消息泵，窗口不会真的停在 TOPMOST —— 结果落在**普通层
-    /// 最前**：在 DSH 之前（看得见）、又绝不压过任何其它程序（§8 第 1 条）。
-    /// ⚠ 不能用 SetWindowPos(form, GetWindow(dshOwner, GW_HWNDPREV), ...)：DSH 在前台时
-    /// GW_HWNDPREV 取到的是紧贴其上的 topmost 窗口（通常是任务栏），把大窗插到它后面会落进
-    /// topmost band，反而把大窗变成全局置顶界（QA f53 复核指出的必修项）。
-    /// f53/建议：WindowMode=="full" 时**不抬前**（大窗铺满工作区，抬前会把设置与圆点整个
-    /// 盖死）；此时只保证可见 + 不透明，z 序交给用户（拖开或先切回窗口模式）。
-    /// 不抢焦点（SWP_NOACTIVATE / RaiseBig 同款，绝不 BringWindowToTop / SetForegroundWindow）。</summary>
-    static void RaiseBigAboveOwner()
+    /// <summary>f56/问题2（用户澄清）：窗口模式下打开 DSH 设置时，大窗**留在任务栏、保持
+    /// visible + Opacity=1**，但压到 DSH 主窗正后方（被设置面板挡住），不再浮在 DSH 之上。
+    /// 这推翻 f53 的 RaiseBigAboveOwner（抬到 DSH 之上）与 f52 的 SW_HIDE（从任务栏消失）。
+    /// 手法：SetWindowPos(form, dshOwner, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE) —— 只把
+    /// 大窗插到 DSH 之后，既不是 SW_HIDE（任务栏按钮还在、用户可从任务栏点回来），也不碰
+    /// HWND_TOPMOST / NOTOPMOST 两步抬序（那会跑到 DSH 上层，与本次要求相反）。
+    /// 保留 f52/A5：dshOwner==0 时 FindDshOwner；f52/A6：Opacity<0.9→1 防 1% 幽灵、
+    /// Visible && !IsWindowVisible → SW_SHOWNOACTIVATE；ownerGoneHidden 门；f55 性能：
+    /// 已紧贴 DSH 之后就不再写 z 序（只读 GetWindow 判定）。
+    /// f56/QA 微返工：suspended 期间**无条件**压到 DSH 之后，不再留「前台是自己就不压」
+    /// 的例外——那会让用户从任务栏点回大窗后每帧 return、大窗永久盖住设置面板，
+    /// 与用户「不要浮到 DSH 上层」的字面要求冲突。关设置后由 RaiseBig(false) 抬回前面。
+    /// full 模式沿用 f53 降级：只保证可见 + 不透明，z 序交给用户，不抢到设置前面。</summary>
+    static void ParkBigBehindOwner()
     {
         try
         {
             if (form == null || !form.IsHandleCreated) return;
-            // f41-fix: 与 RaiseBig 同一道门 —— owner 消失的防抖窗口里不要把大窗拉回来。
+            // f41-fix：与 RaiseBig 同一道门 —— owner 消失的防抖窗口里不要把大窗拉回来。
             if (ownerGoneHidden) return;
             // f52/A5：窗口模式直接启动时 dshOwner 恒为 0（FindDshOwner 只在 mini 三处调用），
             // 这里补一次查找（EnumWindows 仅未命中时跑，命中后零成本）。
@@ -4585,38 +4637,20 @@ static class P
             // 兜底：万一之前某帧把窗藏了，这里确保它仍可见（不抢焦点）。
             // 只在 Visible（用户想显示）时做，圆点隐藏语义的 SW_HIDE 不能被这里翻回来。
             if (Visible && !IsWindowVisible(form.Handle)) ShowWindow(form.Handle, SW_SHOWNOACTIVATE);
-            // f53/建议：full（铺满工作区）模式不抢到设置前面 —— 铺满的大窗一旦置前，DSH 的
-            // 设置卡片和圆点会被整块盖住，用户彻底没法操作。此时只保证「可见、不隐藏」。
+            // full（铺满工作区）模式沿用 f53 降级：不抢到设置前面，z 序交给用户。
             if (WindowMode == "full") return;
-            // f53 返工：用户已经切到别的程序时不要每 200ms 把大窗顶到人家脸上；
-            // 前台是 DSH 或大窗自己（= 用户正在这两者之间操作）才抬序。
-            // 回到 DSH/大窗后的下一轮轮询（<=200ms）会自动补抬，不会漏。
-            // f53/W1：这里必须**无条件**判前台，不能再套 ownerKnown 门 —— dshOwner 没找到时
-            // 门会整段跳过，前台是记事本/浏览器也照样把大窗顶到普通层最前（违反 §8-1 意图）。
-            // dshOwner==0 时 `fg != dshOwner` 恒成立 ⇒ 等价于「前台不是大窗就 return」，
-            // 正是想要的：owner 未知时前台不是自己就不抬。
-            IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero && fg != form.Handle && fg != dshOwner) return;
-            // f55/perf + 防闪：若大窗「下一扇」已经是 DSH（= 已紧贴 DSH 之上），
-            // 本轮跳过两次 SetWindowPos。200ms 轮询里绝大多数帧命中这里，省掉无谓的
-            // z 序重排；只用只读 GetWindow，不碰 topmost band，不会重蹈 GW_HWNDPREV 覆辙。
-            if (dshOwner != IntPtr.Zero && GetWindow(form.Handle, GW_HWNDNEXT) == dshOwner) return;
-            // 经典 no-activate raise：HWND_TOPMOST(-1) → HWND_NOTOPMOST(-2)。两次调用之间
-            // 没有消息泵，窗口不会停留在 TOPMOST；结果 = 普通层最前。
-            SetWindowPos(form.Handle, (IntPtr)(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(form.Handle, (IntPtr)(-2), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // dshOwner 找不到时只做上面的可见/不透明兜底，不盲目压到最底（那才真看不见）。
+            if (dshOwner == IntPtr.Zero || !IsWindow(dshOwner)) return;
+            // f56/QA：这里刻意不判前台 —— suspended(=big+设置开着)期间必须无条件压到
+            // DSH 之后，用户从任务栏点回大窗也不会盖住设置面板；关设置后由
+            // SyncSuspend 的 RaiseBig(false) 抬回前面（no-activate，不抢焦点）。
+            // f55/perf：下一扇（z 序下方一扇）已是 form ⇒ 大窗已紧贴 DSH 之后，
+            // 跳过本帧 SetWindowPos。只读 GetWindow，不碰 topmost band。
+            if (GetWindow(dshOwner, GW_HWNDNEXT) == form.Handle) return;
+            // 核心：大窗压到 DSH 主窗正后方。NOACTIVATE 不抢焦点；无 SW_HIDE，任务栏按钮保留。
+            SetWindowPos(form.Handle, dshOwner, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        catch
-        {
-            // 兜底：万一上面两步之间抛异常把窗口留在 TOPMOST band（那会变成全局置顶，
-            // 违反 §8 第 1 条），这里强行复位成非置顶。
-            try
-            {
-                if (form != null && form.IsHandleCreated)
-                    SetWindowPos(form.Handle, (IntPtr)(-2), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            catch { }
-        }
+        catch { }
     }
 
     /// <summary>大窗收起后，把 DSH 主窗重新拿回前台，避免焦点落回别的应用（例如豆包工作台）盖住界面。</summary>
@@ -4883,10 +4917,10 @@ static class P
             RaiseBig(false);
             FocusRdp();
         }
-        // f53/问题2：suspended(=big+设置开着)时抬到 DSH 之上，不 SW_HIDE（避免断连/原问题复现），
-        // 也不压到 DSH 之后（用户已否定该方向）；Visible==false 的圆点隐藏语义仍保留 SW_HIDE
-        // （故这里必须 && Visible，否则会把用户已隐藏的窗重新显示）。
-        else if (suspended && Visible) { RaiseBigAboveOwner(); HideOverlay(); }
+        // f56/问题2：suspended(=big+设置开着)时压到 DSH 正后方（任务栏按钮保留、不 SW_HIDE，
+        // 避免断连/原问题复现），也不能抬到 DSH 之上（用户已否定该方向）；Visible==false
+        // 的圆点隐藏语义仍保留 SW_HIDE（故这里必须 && Visible，否则会把已隐藏的窗重新显示）。
+        else if (suspended && Visible) { ParkBigBehindOwner(); HideOverlay(); }
         else ShowWindow(form.Handle, SW_HIDE);
         SaveView();
         W_("big " + form.Bounds);
@@ -5064,6 +5098,7 @@ static class P
     static void DisposeCursorLayer()
     {
         try { CursorAnim.Clear(); } catch { }
+        try { CursorAnim.ReleaseCursorIcons(); } catch { }   // f56：DestroyCursor 释放 .cur 句柄
         try
         {
             if (cursor != null)
@@ -5083,6 +5118,15 @@ static class P
     // ------------------------------------------------------------------
     static class CursorAnim
     {
+        // f56：虚拟光标换成用户提供的实心三角箭头 .cur（32/48/64 三尺寸、热点 (1,1)）。
+        // 只改这一行即可换色；5 个文件都随包发布（tools\assets\cursors\）。
+        const string CursorAsset = "blue.cur";
+        const int CursorHotspot = 1;                  // .cur 头里三帧热点均为 (1,1)
+        static readonly int[] CursorSizes = { 32, 48, 64 };
+        static readonly IntPtr[] cursorIcons = new IntPtr[3];
+        static readonly bool[] cursorTried = new bool[3];
+        static bool cursorExitHooked;
+
         const int MaxItems = 32;
         const int MoveMs = 140;
         const int RippleMs = 420;
@@ -5368,8 +5412,74 @@ static class P
             {
                 for (int i = 0; i < ripples.Count; i++) DrawRipple(g, ripples[i], now, ui);
                 for (int i = 0; i < scrolls.Count; i++) DrawScroll(g, scrolls[i], now, ui);
-                if (arrowAlpha > 0.004f) DrawArrow(g, lx, ly, ui, arrowAlpha);
+                if (arrowAlpha > 0.004f) DrawCursor(g, lx, ly, ui, arrowAlpha);
             });
+        }
+
+        /// <summary>f56/QA 微返工：ui 是显示缩放比（min(客户区/远端)，夹 0.6~1.5），不是 DPI
+        /// 倍率本身。按系统 DPI 档位就近选帧的保守版：100%(ui≈1.0)→32px、150%→48px、
+        /// 200%→64px；避免 1:1 时错选 48px 帧（比用户系统箭头大 1.5 倍）。
+        /// 加载与绘制共用此函数，杜绝两处阈值漂移。</summary>
+        static int CursorFrameIndex(float ui)
+        {
+            return ui < 1.25f ? 0 : (ui < 1.75f ? 1 : 2);
+        }
+
+        /// <summary>读取并缓存用户 .cur 素材（LoadImage 直接从多尺寸 .cur 挑最合适的帧，
+        /// 保留 32bpp alpha 与 (1,1) 热点）。失败时回退到内置 GDI+ 箭头，不让光标消失。</summary>
+        static IntPtr GetCursorIcon(float ui)
+        {
+            int idx = CursorFrameIndex(ui);
+            if (cursorTried[idx]) return cursorIcons[idx];
+            cursorTried[idx] = true;
+            try
+            {
+                if (!cursorExitHooked)
+                {
+                    AppDomain.CurrentDomain.ProcessExit += (s, e) => ReleaseCursorIcons();
+                    cursorExitHooked = true;
+                }
+                string path = System.IO.Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "assets", "cursors", CursorAsset);
+                if (!System.IO.File.Exists(path))
+                {
+                    W_("cursor asset missing: " + path);
+                    return IntPtr.Zero;
+                }
+                // IMAGE_CURSOR=2 / LR_LOADFROMFILE=0x0008；cx/cy 指定要挑的帧尺寸。
+                IntPtr h = LoadImage(IntPtr.Zero, path, 2, CursorSizes[idx], CursorSizes[idx], 0x0008);
+                if (h == IntPtr.Zero) h = LoadCursorFromFile(path);
+                cursorIcons[idx] = h;
+                W_("cursor asset " + CursorAsset + " size=" + CursorSizes[idx] + " loaded=" + (h != IntPtr.Zero));
+                return h;
+            }
+            catch (Exception e) { LogErr(e); return IntPtr.Zero; }
+        }
+
+        /// <summary>统一退出清理：释放 LoadImage/LoadCursorFromFile 拿到的 HCURSOR。</summary>
+        public static void ReleaseCursorIcons()
+        {
+            for (int i = 0; i < cursorIcons.Length; i++)
+            {
+                try { if (cursorIcons[i] != IntPtr.Zero) DestroyCursor(cursorIcons[i]); } catch { }
+                cursorIcons[i] = IntPtr.Zero;
+                cursorTried[i] = false;
+            }
+        }
+
+        static void DrawCursor(Graphics g, float x, float y, float ui, float alpha)
+        {
+            IntPtr h = GetCursorIcon(ui);
+            if (h == IntPtr.Zero)
+            {
+                DrawArrow(g, x, y, ui, alpha);      // 资源缺失/加载失败：保留旧箭头兜底
+                return;
+            }
+            int size = CursorSizes[CursorFrameIndex(ui)];   // 与加载共用同一档位，避免尺寸/资源不一致
+            // 热点 (1,1) 对齐到逻辑坐标：光标尖端落在 (x,y)，不偏几十像素。
+            int px = (int)Math.Round(x - CursorHotspot);
+            int py = (int)Math.Round(y - CursorHotspot);
+            cursor.DrawCursorIcon(h, size, px, py, alpha);
         }
 
         static void DrawArrow(Graphics g, float x, float y, float ui, float alpha)
@@ -5399,19 +5509,20 @@ static class P
             if (el < 0 || el >= RippleMs) return;
             float p = el / (float)RippleMs;
             PointF c = cursor.ToLayer(r.X, r.Y);
+            // f56：用户只嫌光标丑、没要求取消动画，但真实 .cur 箭头已足够醒目，
+            // 双圈涟漪改为「一圈很淡」+ 保留点击 1px 下沉，避免继续画麻烦图形。
             DrawRing(g, c.X, c.Y, p, ui);
-            DrawRing(g, c.X, c.Y, (p - 0.30f) / 0.70f, ui);   // 第二圈晚 30% 起跳
         }
 
         static void DrawRing(Graphics g, float x, float y, float q, float ui)
         {
             if (q <= 0f || q >= 1f) return;
             float e = EaseOutCubic(q);
-            float rad = (6f + 16f * e) * ui;                         // 半径 6 → 22（基准）
-            int a = (int)Math.Round(160.0 * Math.Pow(1.0 - q, 1.25)); // alpha 160 → 0
+            float rad = (8f + 12f * e) * ui;                         // 半径 8 → 20（基准）
+            int a = (int)Math.Round(58.0 * Math.Pow(1.0 - q, 1.25));  // f56：alpha 58 → 0（很淡）
             if (a <= 2) return;
             ringPen.Color = Color.FromArgb(a, 255, 255, 255);
-            ringPen.Width = Math.Max(1.2f, 2.0f * ui);
+            ringPen.Width = Math.Max(1f, 1.4f * ui);
             g.DrawEllipse(ringPen, x - rad, y - rad, rad * 2f, rad * 2f);
         }
 
@@ -5454,6 +5565,15 @@ static class P
                 g.DrawLine(scrollPen, x0, y0, x0, y0 - tail);
             }
         }
+
+        // f56：.cur 资源加载（只读文件，不注入、不改系统光标）
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadImage(IntPtr hinst, string lpszName, uint uType,
+            int cxDesired, int cyDesired, uint fuLoad);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadCursorFromFile(string lpFileName);
+        [DllImport("user32.dll")]
+        static extern bool DestroyCursor(IntPtr hCursor);
 
         static void LogErr(Exception e)
         {
@@ -6084,6 +6204,10 @@ class CursorOverlay : Form
     Graphics frameG;
     IntPtr memDc, dibHbm, dibBits;
     int surfW, surfH;
+    // f56：.cur 图标的中转画布（32bpp PArgb），DrawIconEx → AlphaBlend → 复用主 DIB 的 ULW 通路
+    Bitmap iconBmp;
+    Graphics iconG;
+    int iconSurf;
 
     public CursorOverlay(Form target)
     {
@@ -6242,10 +6366,53 @@ class CursorOverlay : Form
         // 顺序：先释放包在 DIB 内存上的 GDI+ 对象，再删 DC（自动反选），最后删位图
         try { if (frameG != null) { frameG.Dispose(); frameG = null; } } catch { }
         try { if (frameBmp != null) { frameBmp.Dispose(); frameBmp = null; } } catch { }
+        try { if (iconG != null) { iconG.Dispose(); iconG = null; } } catch { }
+        try { if (iconBmp != null) { iconBmp.Dispose(); iconBmp = null; } } catch { }
+        iconSurf = 0;
         try { if (memDc != IntPtr.Zero) { DeleteDC(memDc); memDc = IntPtr.Zero; } } catch { }
         try { if (dibHbm != IntPtr.Zero) { DeleteObject(dibHbm); dibHbm = IntPtr.Zero; } } catch { }
         dibBits = IntPtr.Zero;
         surfW = 0; surfH = 0;
+    }
+
+    /// <summary>f56：把真实 .cur 光标画进 layered 窗体的 32bpp 主画布。
+    /// DrawIconEx 保留 .cur 的 alpha；再用 AlphaBlend(AC_SRC_ALPHA) 施加淡出 alpha，
+    /// 沿已有 UpdateLayeredWindow / Blit 通路上屏（不引入 topmost、不改点击穿透）。</summary>
+    public void DrawCursorIcon(IntPtr hCursor, int size, int x, int y, float alpha)
+    {
+        if (hCursor == IntPtr.Zero || frameG == null || size < 8) return;
+        try
+        {
+            if (iconBmp == null || iconSurf != size)
+            {
+                if (iconG != null) { iconG.Dispose(); iconG = null; }
+                if (iconBmp != null) { iconBmp.Dispose(); iconBmp = null; }
+                iconBmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                iconG = Graphics.FromImage(iconBmp);
+                iconSurf = size;
+            }
+            iconG.Clear(Color.Transparent);
+            iconG.Flush(FlushIntention.Sync);
+            // 同步 GDI+ 状态后借用 HDC 给 GDI 的 DrawIconEx / AlphaBlend（同一次借出内使用）。
+            IntPtr srcDc = iconG.GetHdc();
+            try
+            {
+                DrawIconEx(srcDc, 0, 0, hCursor, 0, 0, 0, IntPtr.Zero, DI_NORMAL);
+                frameG.Flush(FlushIntention.Sync);
+                IntPtr dstDc = frameG.GetHdc();
+                try
+                {
+                    BLENDFUNCTION bf = new BLENDFUNCTION();
+                    bf.BlendOp = 0; bf.BlendFlags = 0; bf.AlphaFormat = 1; // AC_SRC_ALPHA
+                    int a = (int)Math.Round(255.0 * (alpha < 0f ? 0f : (alpha > 1f ? 1f : alpha)));
+                    bf.SourceConstantAlpha = (byte)(a < 0 ? 0 : (a > 255 ? 255 : a));
+                    AlphaBlend(dstDc, x, y, size, size, srcDc, 0, 0, size, size, bf);
+                }
+                finally { frameG.ReleaseHdc(dstDc); }
+            }
+            finally { iconG.ReleaseHdc(srcDc); }
+        }
+        catch { }
     }
 
     void Blit()
@@ -6291,6 +6458,16 @@ class CursorOverlay : Form
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER pbmi, uint usage, out IntPtr bits, IntPtr hSection, uint offset);
     [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dstDc, ref POINT dst, ref SIZE2 size, IntPtr srcDc, ref POINT src, int key, ref BLEND blend, int flags);
+    // f56：真实 .cur 绘制（DI_NORMAL=0x0003 = IMAGE|MASK；AC_SRC_ALPHA=0x01）
+    [StructLayout(LayoutKind.Sequential)] struct BLENDFUNCTION
+    {
+        public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat;
+    }
+    [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr hIcon,
+        int cxWidth, int cyWidth, int istepIfAniCur, IntPtr hbrFlickerFreeDraw, uint diFlags);
+    [DllImport("msimg32.dll")] static extern bool AlphaBlend(IntPtr hdcDest, int xDest, int yDest,
+        int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, BLENDFUNCTION blend);
+    const uint DI_NORMAL = 0x0003;
 }
 
 
