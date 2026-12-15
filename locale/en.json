@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Virtual Desktop",
-    "description": "A frameless live-screen panel in DSH with drag, resize and an independent fullscreen window. AI tools are not registered in this version."
+    "description": "A real second Windows desktop inside DSH — same PC, same apps, with screen and input isolated in a child session."
   },
   "ui": {
     "noCapture": "Local capture unavailable: no usable PowerShell capture helper was detected; no simulated desktop image is shown.",

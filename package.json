@@ -1,7 +1,7 @@
 {
   "name": "@manbaout-08/dsh-virtual-desktop",
   "version": "0.5.22",
-  "description": "DSH 虚拟桌面：用 Windows 自身的子会话（ConnectToChildSession）开出第二个桌面——同一块磁盘、同一套已装软件、同一批原位图标、同一套用户配置。画面由 dsvd.exe 全速渲染，鼠标键盘直接进子会话，主桌面不受影响。",
+  "description": "在 DSH 里开一块真正的 Windows 第二桌面：同一台电脑、同一套软件，画面和键鼠都隔离在子会话里。",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -22,8 +22,10 @@
     "dsh-plugin",
     "deepseek-harness",
     "virtual-desktop",
-    "child-session",
-    "windows"
+    "second-screen",
+    "windows",
+    "rdp",
+    "child-session"
   ],
   "exports": {
     ".": "./index.js",

@@ -1,6 +1,6 @@
 meta:
   title: 虚拟桌面
-  description: 在 DSH 右下角显示本机实时桌面小窗，支持拖动、缩放、独立全屏；AI 工具本版未注册。
+  description: 在 DSH 里开一块真正的 Windows 第二桌面：同一台电脑、同一套软件，画面和键鼠都隔离在子会话里。
 ui:
   noCapture: 本机抓屏不可用：未检测到可用的 PowerShell 抓屏助手，未显示任何模拟桌面画面。
   areaLow: 面积不足：把小屏拖大一点（超过 33%）才可最大化。
