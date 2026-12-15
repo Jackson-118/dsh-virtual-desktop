@@ -18,9 +18,13 @@ static class GuestKey
     // 连线后自动发一次）→ 版本戳升级到 f60-edge。
     // f61/公共桌面兜底：新增 WMI 事件型 Edge 启动守卫（Public Desktop 那份 .lnk 因
     // ACL 写不动，只能拦它的启动参数）→ 版本戳升级到 f61-edge。
+    // f62/残留兜底：f61 真机日志铁证 EDGEGUARD 无提权必失败（ManagementException，
+    // Win32_ProcessStartTrace 需管理员），守卫代码保留、失败文案注明 requires admin；
+    // FIXEDGE 对 patch 被拒的 .lnk 加删除兜底（仅当用户桌面存在同名已含
+    // --user-data-dir= 的副本才删）→ 版本戳升级到 f62-edge。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f61-edge";
+    const string BuildTag = "f62-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -526,11 +530,11 @@ static class GuestKey
             {
                 scanned++;
                 object sc = null;
+                string target = ""; // f62: 提到 try 外，patch 抛异常后 catch 里仍可判白名单
                 try
                 {
                     // CreateShortcut 对已存在的 .lnk 是「打开并载入」，Save 才写回。
                     sc = shellType.InvokeMember("CreateShortcut", mf, null, shell, new object[] { lnk });
-                    string target = "";
                     try { object tv = shellType.InvokeMember("TargetPath", gp, null, sc, null); target = tv == null ? "" : tv.ToString(); } catch { }
                     if (string.IsNullOrEmpty(target) ||
                         !target.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase)) { skipped++; continue; }
@@ -546,6 +550,12 @@ static class GuestKey
                 {
                     failed++;
                     Log("automation FIXEDGE patch failed " + lnk + " " + e.GetType().Name + " " + e.Message);
+                    // f62 兜底：patch 失败（真机铁证 = Public Desktop 那份 ACL 对
+                    // INTERACTIVE 只读，UnauthorizedAccessException/TargetInvocationException）
+                    // 时，用户对该 .lnk 仍有 Delete 权限。守卫条件见 TryDeleteDeniedEdgeLnk：
+                    // 仅 msedge.exe 白名单内、且用户桌面存在同名已含 --user-data-dir=
+                    // 的可用副本才删；删不掉只记日志，绝不影响后续扫描。
+                    TryDeleteDeniedEdgeLnk(shellType, shell, mf, gp, lnk, target);
                 }
                 finally { try { if (sc != null && Marshal.IsComObject(sc)) Marshal.ReleaseComObject(sc); } catch { } }
             }
@@ -562,6 +572,72 @@ static class GuestKey
         try { if (Directory.Exists(dir)) list.Add(dir); } catch { }
     }
 
+    /// <summary>
+    /// f62 删除兜底：FIXEDGE patch 某份 Edge .lnk 被拒（权限类异常）时，
+    /// 用用户保留的 Delete 权限把它删掉，使「桌面合并视图」里只剩用户桌面
+    /// 那份已修好的独立 profile 副本（点图标即正常，见 f60）。
+    /// 守卫条件（全部满足才删，任一不满足只记日志保守跳过）：
+    ///   a) 已成功读到 TargetPath 且以 msedge.exe 结尾（与扫描白名单一致；
+    ///      若 CreateShortcut 本身就抛异常则 target 为空，绝不删）；
+    ///   b) 用户桌面存在同名 .lnk 副本；
+    ///   c) 该副本的 Arguments 已含 --user-data-dir=（用同一 WScript.Shell COM
+    ///      反射读取；读取失败视为不满足，跳过删除）。
+    /// 删除本身失败（连 Delete 都被拒/文件被锁）也只记日志，不影响后续扫描。
+    /// </summary>
+    static void TryDeleteDeniedEdgeLnk(Type shellType, object shell,
+        System.Reflection.BindingFlags mf, System.Reflection.BindingFlags gp,
+        string lnk, string target)
+    {
+        try
+        {
+            // 条件 a：白名单核对（target 为空 = CreateShortcut 阶段就失败，没读到目标，保守不删）。
+            if (string.IsNullOrEmpty(target) ||
+                !target.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                Log("automation FIXEDGE removed skipped not-msedge target='" + target + "' (" + lnk + ")");
+                return;
+            }
+            // 条件 b/c：用户桌面同名副本必须存在且已带独立 profile 参数。
+            string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrEmpty(desk))
+            {
+                Log("automation FIXEDGE removed skipped no-user-desktop (" + lnk + ")");
+                return;
+            }
+            string copy = Path.Combine(desk, Path.GetFileName(lnk));
+            if (!File.Exists(copy))
+            {
+                Log("automation FIXEDGE removed skipped no user-desktop copy '" + copy + "' (" + lnk + ")");
+                return;
+            }
+            string copyArgs = "";
+            object sc2 = null;
+            try
+            {
+                sc2 = shellType.InvokeMember("CreateShortcut", mf, null, shell, new object[] { copy });
+                object av = shellType.InvokeMember("Arguments", gp, null, sc2, null);
+                copyArgs = av == null ? "" : av.ToString();
+            }
+            catch (Exception re)
+            {
+                Log("automation FIXEDGE removed skipped read-copy failed '" + copy + "' " + re.GetType().Name + " " + re.Message);
+                return;
+            }
+            finally { try { if (sc2 != null && Marshal.IsComObject(sc2)) Marshal.ReleaseComObject(sc2); } catch { } }
+            if (copyArgs.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                Log("automation FIXEDGE removed skipped user-desktop copy without --user-data-dir ('" + copy + "')");
+                return;
+            }
+            File.Delete(lnk);
+            Log("automation FIXEDGE removed " + lnk + " (patch denied, deleted; user-desktop copy with EdgeVD args remains)");
+        }
+        catch (Exception de)
+        {
+            Log("automation FIXEDGE delete failed " + lnk + " " + de.GetType().Name + " " + de.Message);
+        }
+    }
+
     // ==================================================================
     // f61/公共桌面图标兜底：子会话内「默认 profile Edge」启动拦截。
     //
@@ -571,6 +647,11 @@ static class GuestKey
     // （无 --user-data-dir），默认 profile 撞主会话 Edge 的 User Data\lockfile →
     // 跨会话 ProcessSingleton 找不到消息窗口 → 静默退出。不能提权/改 ACL/写 Public
     // （硬约束），改 .lnk 这条路已证实走不通。
+    //
+    // f62 修订（真机日志 21:26:41 铁证）：上述 WMI 事件订阅需要管理员权限，普通
+    // 权限子会话 start 即抛 ManagementException 拒绝访问——守卫在无提权环境形同
+    // 虚设（降级正确，代码保留）。真正的兜底改为 FIXEDGE 的删除 fallback：patch
+    // 被拒时删掉该 .lnk（用户有 Delete 权限），见 TryDeleteDeniedEdgeLnk。
     //
     // 方案：WMI Win32_ProcessStartTrace **事件订阅**（不是轮询！CPU 几乎为零），只在
     //   (a) 进程名 msedge、(b) SessionId == 本子会话、
@@ -688,7 +769,10 @@ static class GuestKey
         catch (Exception e)
         {
             edgeGuardWatcher = null;
-            Log("automation EDGEGUARD start failed " + e.GetType().Name + " " + e.Message);
+            // f62 文案：Win32_ProcessStartTrace 事件订阅需要管理员，普通权限子会话
+            // 必然 ManagementException 拒绝访问（f61 真机日志）；代码保留，将来有
+            // 提权环境仍可用，这里只把失败原因标注清楚便于判读。
+            Log("automation EDGEGUARD start failed " + e.GetType().Name + " " + e.Message + " (requires admin; skipped)");
         }
     }
 
@@ -812,6 +896,7 @@ static class GuestKey
             // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
             // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
             // f61/公共桌面兜底：版本戳 f61-edge；管道命令清单不变，额外起 WMI 事件守卫。
+            // f62/残留兜底：版本戳 f62-edge；命令清单仍不变，FIXEDGE 加 patch 被拒删除兜底。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             while (true)

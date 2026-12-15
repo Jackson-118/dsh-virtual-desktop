@@ -116,8 +116,11 @@ static class P
     // f59/问题C：新增 EDGE 命令，tag 升到 f59-edge；子会话需重登一次才会加载新 guestkey。
     // f60/点图标：新增 FIXEDGE 命令（修正 Edge .lnk 参数），tag 升到 f60-edge。
     // f61/公共桌面兜底：guestkey 新增 WMI 事件型 Edge 启动守卫（Public .lnk 因 ACL
-    // 写不动），tag 升到 f61-edge；FIXEDGE 入队逻辑与 f60 完全一致，不改。
-    const string GuestKeyBuildTag = "f61-edge";
+    // 写不动）；f61 真机日志证实该订阅需管理员、无提权必失败（代码保留，降级正确）。
+    // f62/残留兜底：FIXEDGE 对 patch 被拒的 .lnk 加删除兜底（仅当用户桌面存在同名
+    // 已含 --user-data-dir= 的副本才删），tag 升到 f62-edge；EDGEGUARD 与 FIXEDGE
+    // 入队逻辑均不改。
+    const string GuestKeyBuildTag = "f62-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
