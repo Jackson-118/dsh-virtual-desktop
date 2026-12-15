@@ -115,7 +115,9 @@ static class P
     // 必须与 tools/guestkey.cs 的 BuildTag 一字不差（guestkey.log 启动行可 grep 到）。
     // f59/问题C：新增 EDGE 命令，tag 升到 f59-edge；子会话需重登一次才会加载新 guestkey。
     // f60/点图标：新增 FIXEDGE 命令（修正 Edge .lnk 参数），tag 升到 f60-edge。
-    const string GuestKeyBuildTag = "f60-edge";
+    // f61/公共桌面兜底：guestkey 新增 WMI 事件型 Edge 启动守卫（Public .lnk 因 ACL
+    // 写不动），tag 升到 f61-edge；FIXEDGE 入队逻辑与 f60 完全一致，不改。
+    const string GuestKeyBuildTag = "f61-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），

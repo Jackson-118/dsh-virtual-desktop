@@ -16,9 +16,11 @@ static class GuestKey
     // f59/问题C：新增 EDGE 命令（子会话内启动独立 profile 的 Edge）→ 版本戳升级。
     // f60/点图标：新增 FIXEDGE 命令（把子会话 Edge .lnk 改成独立 profile 参数，宿主
     // 连线后自动发一次）→ 版本戳升级到 f60-edge。
+    // f61/公共桌面兜底：新增 WMI 事件型 Edge 启动守卫（Public Desktop 那份 .lnk 因
+    // ACL 写不动，只能拦它的启动参数）→ 版本戳升级到 f61-edge。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f60-edge";
+    const string BuildTag = "f61-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -74,6 +76,10 @@ static class GuestKey
     // ------------------------------------------------------------------
     const string KillDonePrefix = "KILLAPPS_DONE";
     static NamedPipeServerStream CommandPipe; // 当前管道实例，仅用于 KILLAPPS 回执
+
+    // f61/公共桌面兜底：WMI 进程启动事件守卫的引用与重启冷却（详见下方 f61 注释块）。
+    static System.Management.ManagementEventWatcher edgeGuardWatcher = null; // 持引用，防 GC 停事件
+    static DateTime edgeGuardLastLaunch = DateTime.MinValue;                 // 重启冷却，防自激循环
 
     /// <summary>系统/宿主关键进程白名单（ProcessName 小写、无扩展名）。</summary>
     static readonly string[] KillAppWhitelist = new string[]
@@ -149,6 +155,8 @@ static class GuestKey
     //     KILLAPPS            f43 退出清理：结束本会话用户应用，回一行 KILLAPPS_DONE N
     //     EDGE                f59 启动独立 profile 的 Edge（子会话内 Process.Start）
     //     FIXEDGE             f60 修正子会话 Edge 快捷方式参数（点图标也走独立 profile）
+    //   f61 的 Edge 守卫不是管道命令：它在 Main() 里独立启动 WMI 事件订阅，
+    //   只兜底公共桌面那份写不动的 .lnk，不改变上面任何命令的协议与语义。
     //   未知命令只记日志、不注入，与旧版 guestkey 的静默忽略语义一致。
     // ==================================================================
 
@@ -554,6 +562,136 @@ static class GuestKey
         try { if (Directory.Exists(dir)) list.Add(dir); } catch { }
     }
 
+    // ==================================================================
+    // f61/公共桌面图标兜底：子会话内「默认 profile Edge」启动拦截。
+    //
+    // 背景（f60 真机铁证）：C:\Users\Public\Desktop\Microsoft Edge.lnk 的 ACL 对
+    // INTERACTIVE 只有 ReadAndExecute，WScript.Shell 无法 Save，FIXEDGE 只能修好
+    // 用户桌面等 4 份；用户点公共桌面那份仍带 --source-shortcut-location=desktop
+    // （无 --user-data-dir），默认 profile 撞主会话 Edge 的 User Data\lockfile →
+    // 跨会话 ProcessSingleton 找不到消息窗口 → 静默退出。不能提权/改 ACL/写 Public
+    // （硬约束），改 .lnk 这条路已证实走不通。
+    //
+    // 方案：WMI Win32_ProcessStartTrace **事件订阅**（不是轮询！CPU 几乎为零），只在
+    //   (a) 进程名 msedge、(b) SessionId == 本子会话、
+    //   (c) 命令行含 --source-shortcut-location= 且不含 --user-data-dir
+    // 三条同时成立时，结束该进程并复用 f59 DoOpenEdge() 以 EdgeVD profile 重启。
+    // 严格白名单 = f59 EDGE、f60 已修好的 4 份 .lnk、Edge 启动加速后台实例、
+    // Chromium 子进程、URL 唤起、主会话 Edge 统统放行，一个字节都不碰。
+    // 任何一步失败只写 guestkey.log，绝不抛到事件线程或管道处理器。
+    // ==================================================================
+
+    /// <summary>
+    /// 是否命中「快捷方式启动的默认 profile Edge」。取不到命令行一律放行，绝不盲杀。
+    /// </summary>
+    static bool EdgeGuardShouldIntercept(string cmdline)
+    {
+        if (string.IsNullOrEmpty(cmdline)) return false;
+        string s = cmdline.ToLowerInvariant();
+        if (s.IndexOf("--user-data-dir", StringComparison.Ordinal) >= 0) return false; // f59/f60 已隔离
+        return s.IndexOf("--source-shortcut-location=", StringComparison.Ordinal) >= 0; // 只认快捷方式启动
+    }
+
+    /// <summary>
+    /// 拦截命中后的重启：3 秒冷却，杜绝「重启→新 Edge 启动事件→再拦截」的自激循环。
+    /// 复用 f59 的 DoOpenEdge()，不重复实现 profile 解析与启动逻辑。
+    /// </summary>
+    static void EdgeGuardRelaunch(uint pid)
+    {
+        DateTime now = DateTime.Now;
+        if ((now - edgeGuardLastLaunch).TotalMilliseconds < 3000.0)
+        {
+            Log("automation EDGEGUARD relaunch skipped cooldown pid=" + pid);
+            return;
+        }
+        edgeGuardLastLaunch = now;
+        Log("automation EDGEGUARD relaunch pid=" + pid + " via f59 DoOpenEdge");
+        DoOpenEdge();
+    }
+
+    /// <summary>
+    /// Win32_ProcessStartTrace 事件回调：严格过滤 + 结束越界进程 + 复用 f59 重启。
+    /// </summary>
+    static void OnEdgeProcessStart(object sender, System.Management.EventArrivedEventArgs e)
+    {
+        try
+        {
+            // 名字过滤放在托管代码里做，不依赖 WQL 的 WHERE/OR 语法（不同 WMI 版本
+            // 的 ProcessName 带/不带 .exe，两种写法都认）；事件驱动，开销可忽略。
+            object nameObj = e.NewEvent.Properties["ProcessName"].Value;
+            if (nameObj == null) return;
+            string pname = nameObj.ToString();
+            if (!string.Equals(pname, "msedge", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(pname, "msedge.exe", StringComparison.OrdinalIgnoreCase)) return;
+
+            object pidObj = e.NewEvent.Properties["ProcessID"].Value;
+            object sidObj = e.NewEvent.Properties["SessionID"].Value;
+            if (pidObj == null) return;
+            uint pid = Convert.ToUInt32(pidObj);
+            uint sid = sidObj == null ? 0u : Convert.ToUInt32(sidObj);
+            if (pid == 0) return;
+            if (sid != (uint)Process.GetCurrentProcess().SessionId) return; // 主会话绝不碰
+
+            // 命令行只能通过 WMI Win32_Process 取；单次按 PID 精确查询，开销可忽略。
+            string cmdline = "";
+            try
+            {
+                string q = "SELECT CommandLine FROM Win32_Process WHERE ProcessID = " + pid;
+                using (var search = new System.Management.ManagementObjectSearcher(q))
+                using (var coll = search.Get())
+                {
+                    foreach (System.Management.ManagementObject mo in coll)
+                    {
+                        try { object cv = mo["CommandLine"]; if (cv != null) cmdline = cv.ToString(); }
+                        finally { try { mo.Dispose(); } catch { } }
+                        break;
+                    }
+                }
+            }
+            catch (Exception qe)
+            {
+                Log("automation EDGEGUARD cmdline failed pid=" + pid + " " + qe.GetType().Name);
+                return; // 拿不到命令行 → 放行，绝不盲杀
+            }
+
+            if (!EdgeGuardShouldIntercept(cmdline)) return; // 白名单放行（f59/f60/子进程/后台/URL）
+
+            Log("automation EDGEGUARD hit pid=" + pid + " sid=" + sid + " cmdline='" + cmdline + "'");
+            try
+            {
+                Process rogue = Process.GetProcessById((int)pid);
+                if (!rogue.HasExited) rogue.Kill();
+                Log("automation EDGEGUARD killed pid=" + pid);
+            }
+            catch (Exception ke) { Log("automation EDGEGUARD kill skipped pid=" + pid + " " + ke.GetType().Name); }
+            EdgeGuardRelaunch(pid);
+        }
+        catch (Exception ex) { Log("automation EDGEGUARD event failed " + ex.GetType().Name + " " + ex.Message); }
+    }
+
+    /// <summary>
+    /// 启动 WMI 事件订阅；本机无 WMI / 权限不足时只记日志，f59/f60 既有路径完全不受影响。
+    /// </summary>
+    static void StartEdgeGuard()
+    {
+        try
+        {
+            // 不做 WQL 过滤：ProcessName 在事件回调里用托管代码判断（带/不带 .exe 都认），
+            // 避免不同 WMI 提供程序对 WHERE/OR 支持的差异。事件本身仍然只在进程启动时投递。
+            string wql = "SELECT * FROM Win32_ProcessStartTrace";
+            var watcher = new System.Management.ManagementEventWatcher(wql);
+            watcher.EventArrived += new System.Management.EventArrivedEventHandler(OnEdgeProcessStart);
+            watcher.Start();
+            edgeGuardWatcher = watcher; // 必须持有引用，否则可能被 GC 回收而停掉事件
+            Log("automation EDGEGUARD started sid=" + Process.GetCurrentProcess().SessionId);
+        }
+        catch (Exception e)
+        {
+            edgeGuardWatcher = null;
+            Log("automation EDGEGUARD start failed " + e.GetType().Name + " " + e.Message);
+        }
+    }
+
     /// <summary>
     /// 自动化命令分发入口。f41 起新增自动化命令、f43 KILLAPPS、f59 EDGE、
     /// f60 FIXEDGE 均走这里；PING 保持"无副作用"语义（仅记存活），
@@ -673,7 +811,9 @@ static class GuestKey
             Log("start session " + me + " console " + console);
             // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
             // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
+            // f61/公共桌面兜底：版本戳 f61-edge；管道命令清单不变，额外起 WMI 事件守卫。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
+            StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             while (true)
             {
                 try
