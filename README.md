@@ -1,5 +1,7 @@
 # DSH 虚拟桌面
 
+> **暂停发布：当前版本存在严重问题，请勿安装。** 修复完成前不会重新提供安装方式。
+
 > 在 DSH 里开一块真正的 Windows 第二桌面。
 
 `dsh-virtual-desktop` 是 DSH 的 Windows 虚拟桌面插件。它使用 Windows 自带的**子会话**（`ConnectToChildSession`）在同一台电脑上再开一个桌面：同一块磁盘、同一套已安装软件、同一套用户配置；画面由本机 RDP 控件实时渲染，鼠标键盘直接进入子会话，主桌面可以继续正常使用。
@@ -30,42 +32,7 @@
 
 ## 安装
 
-### 从 DSH 插件页安装（推荐）
-
-1. 打开 DSH，点击左侧栏的「插件」。
-2. 点击右上角「添加插件」→「安装第三方插件」。
-3. 粘贴包名：
-
-   ```text
-   @manbaout-08/dsh-virtual-desktop
-   ```
-
-4. 点击「安装」，完成后点击「立即启用」。
-5. 重启 DSH。
-
-也可以在终端里安装：
-
-```sh
-dsh plugin --profile desktop add @manbaout-08/dsh-virtual-desktop
-```
-
-安装完成后重启 DSH。
-
-### 从 GitHub 安装（备用）
-
-如果插件页只接受 Git 地址，或需要使用 `main` 分支的最新代码：
-
-```text
-https://github.com/Jackson-118/dsh-virtual-desktop.git
-```
-
-或：
-
-```sh
-dsh plugin --profile desktop add github:Jackson-118/dsh-virtual-desktop
-```
-
-> 从 Git 地址安装时，电脑上需要有 **Git for Windows**，并确保 `git` 已加入 PATH。
+当前版本暂停发布，不提供安装。修复完成并重新发布后，会在这里更新安装方式。
 
 ### 安装后确认
 
