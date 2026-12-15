@@ -32,7 +32,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f64-edge";
+    const string BuildTag = "f66-dialog";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -42,6 +42,12 @@ static class GuestKey
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+    // f66：子会话桌面「系统错误对话框」自动关。见 StartDesktopDialogGuard 注释块。
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hParent, EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion U; }
     [StructLayout(LayoutKind.Explicit)]
@@ -1026,6 +1032,92 @@ static class GuestKey
         }
     }
 
+    // ==================================================================
+    // f66（用户 bug：录屏里虚拟桌面正中间常驻一个 Windows 报错框，从小屏第一帧就存在）：
+    //   标题 C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe
+    //   正文「Windows 无法访问指定设备、路径或文件。你可能没有适当的权限访问该项目。」
+    //   来源：Win11 的 CrossDeviceResume（跨设备接续）登录启动项在子会话里拉起失败，由 shell
+    //   弹的系统错误对话框 —— 不是本插件弹的，不影响虚拟桌面功能，但压在子会话桌面正中间
+    //   又没人会去点「确定」，看着像插件坏了。这里由 guestkey 在**本会话桌面**内自动关掉它：
+    //   只认 (对话框 #32770) + (标题含 SystemApps / Client.CBS / CrossDeviceResume) +
+    //   (正文含「无法访问指定设备…」或英文同义句) 三条同时满足的窗口，绝不碰用户自己的窗口。
+    //   轮询 500ms 常驻（跨设备启动项可能在登录后几秒才弹），任何异常只记日志。
+    // ==================================================================
+    static bool IsKnownStartupErrorDialog(IntPtr h)
+    {
+        try
+        {
+            if (!IsWindowVisible(h)) return false;
+            var cls = new System.Text.StringBuilder(64);
+            if (GetClassName(h, cls, cls.Capacity) == 0) return false;
+            if (cls.ToString() != "#32770") return false;    // 只认系统对话框类
+            var tb = new System.Text.StringBuilder(512);
+            if (GetWindowText(h, tb, tb.Capacity) == 0) return false;
+            string title = tb.ToString();
+            bool titleHit = title.IndexOf("MicrosoftWindows.Client.CBS", StringComparison.OrdinalIgnoreCase) >= 0
+                         || title.IndexOf("CrossDeviceResume", StringComparison.OrdinalIgnoreCase) >= 0
+                         || title.IndexOf("\\Windows\\SystemApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!titleHit) return false;
+            bool bodyHit = false;
+            EnumChildWindows(h, (c, lp) =>
+            {
+                var sb = new System.Text.StringBuilder(512);
+                if (GetWindowText(c, sb, sb.Capacity) > 0)
+                {
+                    string s = sb.ToString();
+                    if (s.IndexOf("无法访问指定设备") >= 0 || s.IndexOf("无法访问指定的设备") >= 0
+                        || s.IndexOf("cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
+                        || s.IndexOf("you may not have appropriate permissions", StringComparison.OrdinalIgnoreCase) >= 0
+                        || s.IndexOf("Impossible d'accéder", StringComparison.OrdinalIgnoreCase) >= 0)
+                        bodyHit = true;
+                }
+                return !bodyHit;
+            }, IntPtr.Zero);
+            return bodyHit;
+        }
+        catch { return false; }
+    }
+
+    static void DesktopDialogGuardLoop()
+    {
+        while (true)
+        {
+            try
+            {
+                Thread.Sleep(500);
+                EnumWindows((h, l) =>
+                {
+                    try
+                    {
+                        if (IsKnownStartupErrorDialog(h))
+                        {
+                            var tb = new System.Text.StringBuilder(512);
+                            GetWindowText(h, tb, tb.Capacity);
+                            Log("DIALOGGUARD close title='" + tb.ToString() + "'");
+                            PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);   // WM_CLOSE
+                        }
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch (Exception ex) { Log("DIALOGGUARD loop " + ex.GetType().Name + " " + ex.Message); }
+        }
+    }
+
+    static void StartDesktopDialogGuard()
+    {
+        try
+        {
+            var t = new Thread(DesktopDialogGuardLoop);
+            t.IsBackground = true;
+            t.Name = "desktop-dialog-guard";
+            t.Start();
+            Log("DIALOGGUARD started sid=" + Process.GetCurrentProcess().SessionId);
+        }
+        catch (Exception e) { Log("DIALOGGUARD start failed " + e.GetType().Name + " " + e.Message); }
+    }
+
     /// <summary>
     /// 自动化命令分发入口。f41 起新增自动化命令、f43 KILLAPPS、f59 EDGE、
     /// f60 FIXEDGE 均走这里；PING 保持"无副作用"语义（仅记存活），
@@ -1152,6 +1244,7 @@ static class GuestKey
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             StartEdgeLaunchGuardPoll(); // f64：非管理员可用的默认 profile Edge 轮询拦截（开始菜单固定项/任意启动路径）
+            StartDesktopDialogGuard();  // f66：自动关掉子会话桌面正中间的系统启动失败报错框（CrossDeviceResume 等）
             while (true)
             {
                 try

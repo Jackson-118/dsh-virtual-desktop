@@ -40,6 +40,11 @@ public interface IMsRdpExtendedSettings
 static class DpiFix
 {
     [DllImport("user32.dll")] static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+    const int HORZRES = 8;          // 逻辑桌面宽度（DPI-unaware 进程被虚拟化后的值）
+    const int DESKTOPHORZRES = 118; // 物理桌面宽度（不受 DPI 虚拟化影响）
     static bool probed;
     static double scale = 1.0;
     static string source = "default-96";
@@ -56,10 +61,39 @@ static class DpiFix
     {
         if (probed) return;
         probed = true;
-        // 主路径：Win10 1607+ 的 GetDpiForSystem()。返回系统 DPI（96/120/144/168/192/240…），
-        // 覆盖 100%/125%/150%/175%/200%/250% 任意缩放，不是只对 150% 写死。
-        // DPI-unaware 进程被 Windows 统一按系统 DPI 虚拟化，所以它和 WinForms 逻辑坐标
-        // 的换算系数在所有显示器上一致。
+        // f66：主路径改为「物理桌面宽 ÷ 逻辑桌面宽」。
+        // f65 把 GetDpiForSystem() 当主探测，但本进程刻意 DPI-unaware（f53），Windows 对它
+        // 做 DPI 虚拟化 → 150% 机器实测 GetDpiForSystem() 仍返回 96（日志铁证
+        // "f65 dpi scale=1 src=GetDpiForSystem:96"），主探测形同虚设，只剩 VisibleFrame
+        // 自校准 1.466 兜底（非精确 1.5，且第一次动画前抓屏/取框都在用错比例）。
+        // 不依赖 DPI awareness 的可靠办法：GDI 的 DESKTOPHORZRES 是物理像素（不虚拟化），
+        // HORZRES 是本进程看到的逻辑像素，两者之比即系统缩放（150%: 2560/1707 ≈ 1.4997）。
+        try
+        {
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            if (hdc != IntPtr.Zero)
+            {
+                try
+                {
+                    int physW = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    int logW = GetDeviceCaps(hdc, HORZRES);
+                    if (physW > 0 && logW > 0)
+                    {
+                        double s = physW / (double)logW;
+                        if (s >= 0.99 && s <= 4.0)
+                        {
+                            if (Math.Abs(s - 1.0) <= 0.004) { scale = 1.0; source = "gdi:100%(" + physW + "/" + logW + ")"; return; }
+                            scale = Math.Round(s, 4);
+                            source = "gdi:phys/logical(" + physW + "/" + logW + ")";
+                            return;
+                        }
+                    }
+                }
+                finally { ReleaseDC(IntPtr.Zero, hdc); }
+            }
+        }
+        catch { }
+        // 兜底 1：Win10 1607+ 的 GetDpiForSystem()（在能拿到正确 DPI 的进程里仍有效）
         try
         {
             uint d = GetDpiForSystem();
@@ -69,10 +103,9 @@ static class DpiFix
                 source = "GetDpiForSystem:" + d;
                 return;
             }
-            if (d == 96) { scale = 1.0; source = "GetDpiForSystem:96"; return; }
         }
         catch { }
-        // 兜底：旧系统没有 GetDpiForSystem → 读 HKCU\Control Panel\Desktop\LogPixels
+        // 兜底 2：旧系统 → 读 HKCU\Control Panel\Desktop\LogPixels
         // （125%=120, 150%=144, 175%=168, 200%=192），再不行按 1.0 处理（100% 布局）。
         try
         {
@@ -205,7 +238,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f64-edge";
+    const string GuestKeyBuildTag = "f66-dialog";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -275,6 +308,17 @@ static class P
     static Rectangle settingsHiddenRect;
     static RECT lastOwnerRect;
     static bool animating;
+    // f66（用户 bug：点大窗 ✕ 缩回小屏 = 大窗瞬间消失 → 小屏先闪出来 → 大窗快照又弹出来缩一遍）：
+    // EnterMini/EnterBig 在快照动画真正启动（animating=true）之前，有一段同步准备期：
+    // FinishMini(keepHidden) 已经把 Mode 切成 "mini"、form 也已 SW_HIDE，但 animating 还是 false；
+    // 这期间 PrepareForAnimation 的整屏抓图和 Application.DoEvents() 会把 1ms follow 定时器（以及
+    // 200ms Poll）泵起来 → MiniShowWatchdog 看到「Mode=mini + !animating + 窗口不在屏上」→
+    // ShowMiniWindow() 提前把真小屏放出来；随后 AnimateSnapshot 才弹出一张 大窗尺寸 的快照盖上去
+    // 再做缩小动画 = 视频里 f587 mini 先出现、f588 大窗快照又弹回来。日志里紧跟在每次 collapse
+    // 后面的 "watchdog: mini off-screen while should-show -> ShowMiniWindow" 就是这一枪。
+    // switching = 切换准备期（从进入 EnterMini/EnterBig 到动画启动或直接返回），期间 follow/Poll
+    // 一律跳过，绝不在这条缝里做任何「自愈显示 / 切模式 / 停靠」。
+    static bool switching;
     static int lastOwnerMoveTick;
     static int lastBigLayoutTick;
     static int lastRegionTick;
@@ -381,6 +425,7 @@ static class P
     static string ViewPath = Path.Combine(Dir, "view.json");
     static string Mode = "big";                  // big = 现在这个窗口；mini = 无边框小屏
     public static bool IsMiniMode { get { return Mode == "mini"; } }
+    public static bool IsBigMode { get { return Mode == "big"; } }
     public static bool IsPreparedHidden { get { return PreparedHidden; } }
     static Rectangle MiniRect = Rectangle.Empty; // 小屏位置（屏幕坐标）
     static Rectangle MiniArea = Rectangle.Empty; // 允许活动的范围（屏幕坐标）
@@ -536,7 +581,7 @@ static class P
         W_("settings: " + W + "x" + H + " quality=" + Quality + " priority=" + Priority + " smart=" + SmartSize);
         // f65：把 DPI 换算系数写进日志，以后任何一台上报日志就能判断动画几何是否走了缩放分支，
         // 不需要再靠录屏逐帧看。
-        W_("f65 dpi scale=" + DpiFix.Scale.ToString("0.###") + " src=" + DpiFix.Source + " logicalScreen=" + SystemInformation.VirtualScreen);
+        W_("f66 dpi scale=" + DpiFix.Scale.ToString("0.###") + " src=" + DpiFix.Source + " logicalScreen=" + SystemInformation.VirtualScreen);
 
         if (!LoadCred())
         {
@@ -879,6 +924,7 @@ static class P
         var follow = new System.Windows.Forms.Timer { Interval = 1 };
         follow.Tick += (s, e) =>
         {
+            if (switching) return;   // f66：切换准备期（见 switching 注释）不跑自愈/跟随/停靠
             if (Mode == "mini")
             {
                 int now = Environment.TickCount;
@@ -1242,6 +1288,7 @@ static class P
 
     static void Poll()
     {
+        if (switching) return;   // f66：切换准备期不做任何轮询/自愈（见 switching 注释）
         EnsureOwner();
         OwnerExitWatchdog();   // f30 fix 2: self-exit when DSH is really gone
         CheckUi();
@@ -3329,6 +3376,13 @@ static class P
         // f26: 标题栏卷帘还没收尾时又要缩回小屏：先停掉并还原快照层裁剪，下面的抓图/隐藏
         // 才不会被半裁的 Region 干扰（快照层随后由 AnimateSnapshot 的收尾统一 Dismiss）。
         StopTitleBarReveal(true);
+        // f66：从这里到动画真正启动（AnimateSnapshot 里 animating=true）或直接返回为「切换准备期」，
+        // 期间 form 可能已经 SW_HIDE、Mode 已经切成 mini，但 animating 仍为 false ——
+        // follow/Poll 定时器一旦在这条缝里被 DoEvents 泵起来，MiniShowWatchdog 会误判小屏掉线并
+        // 提前 ShowMiniWindow（= 视频里 mini 先闪出来、大窗快照再弹回来的根因）。switching 屏蔽之。
+        switching = true;
+        try
+        {
         // f30 fix 1: a big window closed via X while MAXIMIZED must drop back to
         // the Normal state before any mini geometry is applied. Otherwise WinForms
         // keeps the stale Maximized state and FinishMini's SetClientSize /
@@ -3339,6 +3393,12 @@ static class P
         // exactly the geometry we want to remember.
         if (form.WindowState != FormWindowState.Normal)
         {
+            // f66：最大化状态再点 ✕ 缩回时，直接 WindowState=Normal 会把还原后的 Normal 大窗
+            // 以 100% 不透明度闪 1 帧（视频 f419：先闪一帧带标题栏的窗口模式大窗，下一帧才消失）。
+            // 同 animateFromBig 判定：确实要抓快照做缩小动画时先压成 Opacity=0 再还原；
+            // 实测 PrintWindow(PW_RENDERFULLCONTENT) 对 Opacity=0 的已还原窗口仍能拍到内容。
+            bool hideBeforeRestore = animate && Mode == "big" && Visible && !suspended && !animating;
+            if (hideBeforeRestore) { try { form.Opacity = 0; } catch { } }
             // Setting Normal alone makes WinForms restore to the pre-maximize
             // bounds (RestoreBounds); no explicit SetBounds is needed here.
             form.WindowState = FormWindowState.Normal;
@@ -3433,12 +3493,15 @@ static class P
             }
 
             form.MinimumSize = Size.Empty;
+            try { form.Opacity = 1; } catch { }   // f66：hideBeforeRestore 压成 0 后走 fallback 要还原，否则动画看不见
             W_("mini animation " + form.Bounds + " -> " + target + " (fallback)");
             AnimateBounds(target, 260, () => FinishMini(target), null);
             return;
         }
         if (snapshot != null) snapshot.Dismiss();
         FinishMini(target);
+        }
+        finally { switching = false; }
     }
 
     static void FinishMini(Rectangle r, bool keepHidden = false)
@@ -5065,6 +5128,11 @@ static class P
         // f26: 标题栏卷帘是独立于 animating 的收尾计时器；这里先兜底收掉，
         // 避免上一轮卷帘的裁剪留在快照层上。
         StopTitleBarReveal(true);
+        // f66：同 EnterMini——下面 HideOverlay()/DoEvents() 与 SetBounds 的准备期里
+        // animating 仍为 false，follow/Poll 被泵起来会提前做判定/停靠，这里整段屏蔽。
+        switching = true;
+        try
+        {
         // f30 fix 1: defensive — the big window is always used in the Normal
         // state. If a stale Maximized state ever reaches this entry (e.g. the
         // X-while-maximized path), drop it back BEFORE "from"/target geometry
@@ -5299,6 +5367,8 @@ static class P
         else ShowWindow(form.Handle, SW_HIDE);
         SaveView();
         W_("big " + form.Bounds);
+        }
+        finally { switching = false; }
     }
 
     /// <summary>Win11 的 DWM 圆角；老系统退回 Region 圆角。</summary>
@@ -6033,6 +6103,16 @@ class HostForm : Form
                 np.r0 = r;
                 Marshal.StructureToPtr(np, m.LParam, false);
             }
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        // f66：双击标题栏缩回小屏改在窗体自身 WndProc 里拦（WM_NCLBUTTONDBLCLK=0xA3）。
+        // 旧 TitleDblHook(NativeWindow) 挂在 form.Handle 上，而 EnterBig 切
+        // FormBorderStyle=Sizable 会重建 HWND —— 钩子一旦落在旧句柄上，双击就退化成系统原生
+        // 「最大化」（= 视频 f287 突然整屏窗口）。窗体自己的 WndProc 跟着 HWND 走，永不失效。
+        if (m.Msg == 0xA3 && P.IsBigMode)
+        {
+            try { P.BackToMini(); } catch { }
             m.Result = IntPtr.Zero;
             return;
         }

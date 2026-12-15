@@ -1,5 +1,13 @@
 # Changelog
 
+## 未发布 · f66（2026-12-16 第三支 150% 机器录屏逐帧取证后修复；暂停发布中）
+
+- **点大窗 ✕ 缩回小屏「大窗瞬间消失 → 小屏先闪出来 → 大窗快照又弹回来缩一遍」**（`tools/dsvd.cs`）：新录屏逐帧证据（f207 点 ✕ → f208–f211 空白 4 帧 → f212 小屏真窗出现 → f213 大窗尺寸快照弹出 → f213–f222 才做缩小动画；f584→f601、f419→f440 复现三次）。根因：`EnterMini` 的快照动画准备期里 `FinishMini(target, keepHidden:true)` 已把 `Mode="mini"`、`form` 已 `SW_HIDE`，但 `animating` 仍为 false；随后 `snapshot.PrepareForAnimation()` 的整屏抓屏 + `Application.DoEvents()` 把 1ms `follow` 定时器泵起来 → `MiniShowWatchdog()` 看到「Mode=mini + !animating + 不在屏上」→ `ShowMiniWindow()` 提前把真小屏放出来（日志里紧跟每次 collapse 的 `watchdog: mini off-screen while should-show -> ShowMiniWindow` 即此枪）；1 帧后 `AnimateSnapshot` 才弹出大窗快照重做缩小动画。新增 `switching` 切换准备期标志：`EnterMini`/`EnterBig` 自进入起置 true（try/finally 复位），follow 定时器与 `Poll()` 在 switching 期间直接 return，绝不在准备期做自愈显示/停靠/切模式。
+- **最大化状态点 ✕ 缩回：闪 1 帧带标题栏的 Normal 大窗**（`tools/dsvd.cs` `EnterMini`，录屏 f419）：f30 的 `WindowState = Normal` 在捕获快照之前就还原并显示窗口。现与 `animateFromBig` 同判定：真要抓快照缩小动画时先 `form.Opacity=0` 再还原（实测 `PrintWindow(PW_RENDERFULLCONTENT)` 对 Opacity=0 的已还原窗口仍能拍到内容），fallback 分支恢复 `Opacity=1`。
+- **双击标题栏缩回小屏偶发失效、变成系统原生「最大化」**（`tools/dsvd.cs`）：旧 `TitleDblHook(NativeWindow)` 绑在 `form.Handle` 上，`EnterBig` 切 `FormBorderStyle=Sizable` 会重建 HWND，钩子可能落在旧句柄上，于是双击退化成最大化（录屏 f287 突然整屏窗口模式）。改为在 `HostForm.WndProc` 直接拦 `WM_NCLBUTTONDBLCLK (0xA3)`（big 模式 → `BackToMini()`），随 HWND 重建永不失效。
+- **`GetDpiForSystem()` 在 DPI-unaware 进程里恒返回 96，f65 主探测形同虚设**（`tools/dsvd.cs` `DpiFix`）：150% 机器日志铁证 `f65 dpi scale=1 src=GetDpiForSystem:96`，全靠 `VisibleFrame` 自校准 1.466 兜底。改主路径为 GDI 物理/逻辑比值：`DESKTOPHORZRES ÷ HORZRES`（`GetDeviceCaps`，不受 DPI 虚拟化影响，150% = 2560/1707 ≈ 1.4997），`GetDpiForSystem` 与注册表 `LogPixels` 降为兜底；启动日志 `f66 dpi scale=… src=gdi:phys/logical(…)`。
+- **虚拟桌面正中间常驻 Windows 报错框**（`tools/guestkey.cs` + tag `f66-dialog`）：录屏 f0 起子会话桌面中央即有 `C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe` 的「Windows 无法访问指定设备、路径或文件。你可能没有适当的权限访问该项目。」——Win11 跨设备接续登录启动项在子会话里启动失败时 shell 弹的系统错误框，不是插件弹的。guestkey 新增 `DIALOGGUARD` 后台线程（500ms）：仅当窗口同时满足 `#32770` 对话框 + 标题含 `MicrosoftWindows.Client.CBS`/`CrossDeviceResume`/`\Windows\SystemApps\` + 正文含「无法访问指定设备」/英文同义句 → `PostMessage(WM_CLOSE)` 关闭；不碰任何用户窗口，异常只记日志。`GuestKeyBuildTag`/`BuildTag` 升至 `f66-dialog`（子会话需重登一次生效）。
+
 ## 未发布 · f65（2026-12-16 另一台 150% DPI 机器录屏逐帧取证后修复；暂停发布中）
 
 - **高 DPI（125%/150%）下小屏↔窗口模式切换「整片被放大 / 残影 / 飞偏」**（`tools/dsvd.cs`）：进程仍保持 DPI-unaware（不改 f53 设计），新增 `DpiFix`（`GetDpiForSystem()/96`）在物理/逻辑坐标边界统一换算：
