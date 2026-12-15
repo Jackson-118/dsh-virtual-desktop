@@ -1155,6 +1155,19 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
           const TOP_AVOID_BAND = 100                // 几何兜底带：视口 top 0~100px
           const AVOID_MAX_STEPS = 3                 // 最多连续左挪 3 次
           const BG_ROW_TOL = 20                     // 左邻判定用「标签自己那排」的容差
+          /* f57：用户截图反馈「圆点离『后台任务 1』胶囊太远」（实测圆点右缘与胶囊左缘
+             差了约 66px，不是净空 10px）。原因是目标几何取错了对象 + 避让抓了大容器：
+               · probeBgTask 命中的是胶囊**内部**的文本节点（bHt3XG_part / title 等），
+                 它的 rect 与「可见胶囊边框盒」（bHt3XG_trigger 按钮）不是同一个；
+               · findBgLeftNeighbor 的搜索窗 220px 会把 675px 宽的正文行/外层容器当
+                 「同排左邻」，命中后按「挪到左邻左边」把圆点整段推远；
+               · avoidTopBarOverlap 又把胶囊的**外层容器**（an3WzG_headerUtilities 之类，
+                 盒子比可见胶囊宽出几十 px）当 blocker，再左推一次。
+             这里只加两个常量：左邻搜索窗收紧到 120px（够覆盖 ⋮ / 更新 / 模型下拉这类
+             真正同排左邻），并且左邻必须是「按钮级」的小元素（大容器/正文行不算）。 */
+          const BG_NEIGHBOR_WINDOW = 120
+          const BG_NEIGHBOR_MAX_W = 260
+          const BG_NEIGHBOR_MAX_H = 48
           /* f47: 目标稳定化参数（f46 的量化/滞回保留；f46 的锁定/双确认已回退）。
              - BG_QUANT: 最终 left/top 量化到 2px 网格，抹掉亚像素抖动；
              - BG_HYST : 变化 <6px 时保持旧目标，避免候选节点/障碍缓存的几像素摇摆
@@ -1188,10 +1201,35 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
               const nr = item.getBoundingClientRect()
               if (Math.abs((nr.top + nr.height / 2) - labelCenterY) > BG_ROW_TOL) continue
               if (nr.right > labelLeft + 1 || nr.left >= labelLeft) continue
-              if (nr.right < labelLeft - 220) continue
+              if (nr.right < labelLeft - BG_NEIGHBOR_WINDOW) continue
+              // f57：只认「按钮级」同排左邻。正文消息行（WnIAvG_row，675×24）虽然也带
+              // title/aria 属性、Y 也落在同排容差里，但它不是顶栏按钮，拿它的左缘当
+              // 落位基准会把圆点从胶囊旁边一路推到屏幕中间。
+              if (nr.width > BG_NEIGHBOR_MAX_W || nr.height > BG_NEIGHBOR_MAX_H) continue
               if (nr.right > neighborRight) { neighborRight = nr.right; neighbor = item }
             }
             return neighbor
+          }
+
+          /* f57：「后台任务 N」胶囊的**可见本体**。
+             命中文本节点（bHt3XG_part / bHt3XG_title / 1px 的 bHt3XG_name 隐藏摘要）之后，
+             向上找最近的交互容器（DSH 是 <button class="… bHt3XG_trigger">）—— 它的边框盒
+             就是屏幕上那个圆角胶囊。这样圆点永远贴「看得见的胶囊」左缘，而不是贴某个
+             内部文本节点（内部节点在折叠/展开动画里比胶囊窄、比胶囊偏右几十 px）。
+             只在祖先仍然「像顶栏小按钮」时才上溯（高 ≤48 / 宽 ≤420），绝不爬到整条顶栏。 */
+          function bgPillOf(el) {
+            let cur = el
+            let best = el
+            for (let i = 0; i < 6 && cur; i += 1) {
+              const r = cur.getBoundingClientRect()
+              if (!(r.width > 0 && r.height > 0)) break
+              if (r.height > 48 || r.width > 420) break
+              if (cur.matches?.('button, [role="button"]')) { best = cur; break }
+              const cls = typeof cur.className === 'string' ? cur.className : ''
+              if (/trigger|pill|chip|badge/i.test(cls)) { best = cur; break }
+              cur = cur.parentElement
+            }
+            return best
           }
 
           // 在整条顶栏带里找「后台任务 N」：textContent 精确匹配（清空白）+
@@ -1229,8 +1267,10 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
               if (better) { bestKey = key; best = el }
             }
             if (!best) return null
-            const lr = best.getBoundingClientRect()
-            return { el: best, neighborEl: findBgLeftNeighbor(best, lr) }
+            // f57：命中文本节点只是「找到胶囊」的手段，落位一律以可见胶囊本体为准。
+            const pill = bgPillOf(best)
+            const lr = pill.getBoundingClientRect()
+            return { el: best, pillEl: pill, neighborEl: findBgLeftNeighbor(pill, lr) }
           }
 
           function clearBgTaskState() {
@@ -1253,10 +1293,20 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
               bgProbe = { at: now, hit: probeBgTask() }
             }
             const hit = bgProbe.hit
-            if (!hit) return null
+            // f57：探测落空时必须清掉 bgTaskActive —— 原来直接 return null，
+            // 标志会残留 true（dot-diag 里能看到 bgTaskActive:true 但已无胶囊）。
+            // 只在「之前确实命中过」时清一次：clearBgTaskState 会把探测节流时间戳也复位，
+            // 若无条件调用，没有胶囊的常态下每帧都会做一次全量 DOM 扫描（性能回归）。
+            if (!hit)
+            {
+              if (dot.bgTaskActive) clearBgTaskState()
+              return null
+            }
             // 缓存有效期内页面可能换页/滚动，标签断开或跑出顶栏带就立刻放弃避让
-            const r = hit.el.getBoundingClientRect()
-            if (!hit.el.isConnected || !(r.width > 0 && r.height > 0) ||
+            // f57：几何一律取「可见胶囊本体」（pillEl），取不到才退回命中元素。
+            const pillEl = (hit.pillEl && hit.pillEl.isConnected) ? hit.pillEl : hit.el
+            const r = pillEl.getBoundingClientRect()
+            if (!pillEl.isConnected || !(r.width > 0 && r.height > 0) ||
                 r.top < 0 || r.top >= BG_TOP_BAND || r.bottom <= 0) {
               bgProbe.hit = null
               clearBgTaskState()
@@ -1272,6 +1322,9 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                   ? Math.round(anchorRect.top + anchorRect.height / 2) : -1
                 console.debug('[dvd] dot avoid background tasks: ' + cleanText(hit.el) +
                   ' @' + Math.round(r.left) + ',' + Math.round(r.width) +
+                  ' | pill=' + (pillEl.tagName || '') + '.' +
+                  String(pillEl.className || '').slice(-24) +
+                  ' @' + Math.round(r.left) + ',' + Math.round(r.right) +
                   ' | labelY=' + labelY + ' anchorY=' + anchorY +
                   ' dY=' + (anchorY < 0 ? 'n/a' : labelY - anchorY))
               } catch {}
@@ -1296,7 +1349,10 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             return {
               left: Math.round(Math.max(8, left)),
               // 纵向与「标签自身」居中对齐（不是与锚点对齐），并防出屏
-              top: Math.round(Math.max(8, r.top + (r.height - DVD_DOT_SIZE) / 2))
+              top: Math.round(Math.max(8, r.top + (r.height - DVD_DOT_SIZE) / 2)),
+              // f57：把胶囊本体交给 tickDot 的几何兜底（avoidTopBarOverlap），
+              // 让它在 mode=1 时能识别「胶囊的外层容器」而不是把它当障碍。
+              pillEl: pillEl
             }
           }
 
@@ -1361,7 +1417,12 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
           }
 
           // 返回修正后的 left（top 不变）；已含出屏保护。
-          function avoidTopBarOverlap(left, top) {
+          // f57：pillEl 非空 = 这次目标由「后台任务 N」胶囊算出（mode 1）。
+          // 此时胶囊的**外层容器**（an3WzG_headerUtilities 这类 flex 包装 div，盒子比
+          // 可见胶囊宽出几十 px、本身没有可见内容）不是视觉障碍：拿它的左缘当 blocker
+          // 会把圆点从胶囊旁边再左推一次（真机实测被推到 66px 开外）。
+          // 只跳过「包含胶囊的祖先」与「比按钮宽得多的大容器」，真正的同排按钮仍然避让。
+          function avoidTopBarOverlap(left, top, pillEl) {
             const obstacles = topBarObstacles()
             for (let step = 0; step < AVOID_MAX_STEPS; step += 1) {
               let blocker = null
@@ -1372,6 +1433,10 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                 // -34px 连续左飞 —— f46 回归的飞行轨迹正是这个形状。
                 if (o.el === dot.el || o.el === dot.tip) continue
                 if (o.el.closest?.('[data-dvd-dot], .dvd-tip')) continue
+                if (pillEl) {
+                  if (o.el !== pillEl && o.el.contains?.(pillEl)) continue   // 胶囊的祖先容器
+                  if (o.el !== pillEl && (r.width > 200 || r.height > 56)) continue  // 顶栏大容器
+                }
                 // 2px 容差：贴边也算压住，避免过渡结束时看着像擦边。
                 // P2 决定不改：这里刻意与 dotClearance() 脱钩 —— 侧栏态净空是 4px，
                 // 若把容差也提到 4px，33px 窄缝里「左邻右缘+3」会被误判成相交，
@@ -1887,7 +1952,7 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             if (avoid) { left = avoid.left; top = avoid.top }
             // f44 几何兜底：哪怕标签探测失效，只要目标矩形压住顶栏任何按钮/标签
             // 就自动左挪出净空。放在 avoid 之后，两种定位路径都受保护。
-            left = avoidTopBarOverlap(left, top)
+            left = avoidTopBarOverlap(left, top, avoid ? avoid.pillEl : null)
             // f47: 单帧左移硬上限 —— 以「上一次真正写入的目标」为基准，任何一帧
             // 最多左挪 60px。f46 回归里那种每帧左移几十 px 的连续左飞被彻底堵死：
             // 就算某个上游环节算错，圆点最多快速滑行几帧后停住，不会瞬移消失。
@@ -2166,6 +2231,30 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
               obstacles: wrap(() => topBarObstacles()
                 .map((o) => elOut(o.el, false)).sort((a, b) => a.left - b.left), []),
               clearance: wrap(() => dotClearance(), null),
+              // f57：胶囊避让的可核对快照。下一轮真机只要 Read dot-diag.json 的 bg 段就能
+              // 确认「圆点贴的是可见胶囊左缘、净空 = clearance」，不用再猜内部节点。
+              bg: wrap(() => {
+                const hit = bgProbe.hit
+                if (!hit) return { active: dot.bgTaskActive }
+                const pillEl = (hit.pillEl && hit.pillEl.isConnected) ? hit.pillEl : hit.el
+                const pr = pillEl.getBoundingClientRect()
+                const nEl = hit.neighborEl
+                return {
+                  active: dot.bgTaskActive,
+                  hitTag: hit.el.tagName || '',
+                  hitClass: String(hit.el.className || '').slice(0, 80),
+                  hitText: cleanText(hit.el).slice(0, 40),
+                  hitRect: rectOut(hit.el.getBoundingClientRect()),
+                  pillTag: pillEl.tagName || '',
+                  pillClass: String(pillEl.className || '').slice(0, 80),
+                  pillRect: rectOut(pr),
+                  neighbor: nEl && nEl.isConnected ? {
+                    className: String(nEl.className || '').slice(0, 80),
+                    rect: rectOut(nEl.getBoundingClientRect())
+                  } : null,
+                  expectLeft: Math.round(pr.left - DVD_DOT_SIZE - dotClearance())
+                }
+              }, null),
               circle: wrap(() => {
                 const el = dot.el
                 if (!el) return null

@@ -335,13 +335,13 @@ static class P
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
-    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
     [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h, IntPtr rgn, bool redraw);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
     const uint GW_HWNDPREV = 3;
-    const uint GW_HWNDNEXT = 2;   // f55/perf：只读判断「大窗下一扇是否就是 DSH」，用于抬序幂等
+    // f57：GW_HWNDNEXT / GetWindow 的 z 序幂等判定随 ParkBigBehindOwner 一起删除 ——
+    // 大窗在「设置开着 / 没开」时不再有任何 z 序写入（§29）。
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
@@ -693,7 +693,7 @@ static class P
         // f53/问题2：big+设置开着冷启动时，不 SW_HIDE（原问题复现 + §16.8 D2 断连风险），
         // 也不压到 DSH 之后（用户已否定），改为抬到 DSH 之上、保持可见。
         // 此时 Mode 已是 "big"（suspended 只在 big 为真；mini 走 EnterMini 不经这里）。
-        form.Shown += (s, e) => { if (PreparedHidden) { form.Opacity = 0.01; form.ShowInTaskbar = false; ParkPrepared(); } else if (suspended) { ParkBigBehindOwner(); HideOverlay(); } };
+        form.Shown += (s, e) => { if (PreparedHidden) { form.Opacity = 0.01; form.ShowInTaskbar = false; ParkPrepared(); } else if (suspended) { EnsureBigVisibleInSettings(); HideOverlay(); } };
         if (bootMini) EnterMini(true);
         ax.CreateControl();
         if (!miniReady) ParkRdpSurface();
@@ -1225,21 +1225,21 @@ static class P
                 if (changed && form.IsHandleCreated) SuspendRect = form.Bounds;
                 // f52/A6：冷启动(big+设置开着)时窗口可能已被 Shown/EnterBig 的旧 SW_HIDE 藏掉，
                 // 原来只看 IsWindowVisible 会把这条纠正路挡死。补 (Visible && !bigOwnerHidden)
-                // 让「本该可见」的大窗即便当前被藏也进来，走 ParkBigBehindOwner 幂等压序收敛。
+                // 让「本该可见」的大窗即便当前被藏也进来做一次可见/不透明兜底。
                 if (form.IsHandleCreated && (IsWindowVisible(form.Handle) || (Visible && !bigOwnerHidden)))
                 {
-                    // f56/问题2（用户澄清）：大窗(窗口模式)打开设置时既不 SW_HIDE（任务栏按钮
-                    // 要保留 + §16.8 D2 断连风险），也不抬到 DSH 之上（f53 方向被用户否定：
-                    // 会盖住设置面板）。改为把大窗压到 DSH 主窗正后方，保持 visible +
-                    // Opacity=1 + 任务栏可见，由用户从任务栏点回来（不抢焦点）。
+                    // f57/问题3（用户最新澄清）：「打开设置这个在任务栏可见，但是打不打开设置这个
+                    // 窗口模式他依旧是这种状态」——大窗的 z 序/位置/任务栏状态必须与「设置没开」
+                    // 时**完全一样**。所以这里既不做 f56 的「压到 DSH 之后」，也不做 f53 的
+                    // 「抬到 DSH 之上」，更不 SW_HIDE；只保留与 z 序无关的可见性/不透明兜底。
                     if (PreparedHidden) ParkPrepared();
                     // f52/A6：启动段 form.Opacity=0.01 是无条件设的；big+设置开着重启宿主这条路径
                     // 没人复位 Opacity（不走 RestorePrepared / EnterBig 的 parked 复位），必须在此复位，
                     // 否则大窗 RDP 不断连了但停在 1% 不透明度——用户看不见窗口（原症状换形式复现）。
-                    else { if (form.Opacity < 0.9) form.Opacity = 1; ParkBigBehindOwner(); }
+                    else { if (form.Opacity < 0.9) form.Opacity = 1; EnsureBigVisibleInSettings(); }
                     HideOverlay();
                 }
-                if (changed) W_("big suspended by ui (parked behind DSH, visible) opacity=" + form.Opacity);
+                if (changed) W_("big suspended by ui (visible, z-order untouched) opacity=" + form.Opacity);
                 return;
             }
             if (!suspended) return;
@@ -1249,10 +1249,8 @@ static class P
             {
                 // f52/问题A：big 模式打开设置时窗口从未离开原位（也不压序），关设置时
                 // 无需再按 SuspendRect 摆位置（那是旧 SW_HIDE 方案的还原动作）。
-                // f56/问题2：关掉设置时用 RaiseBig(false) 把大窗从 DSH 后方抬回普通层最前，
-                // 不抢焦点（no-activate）—— 用户这时多半还在 DSH 里（刚关掉设置），
-                // Activate 过去会把焦点从 DSH 抢走。FocusRdp() 自己有「前台不是大窗就
-                // 直接 return」的守卫，所以这里调用是安全的。
+                // f57/问题3：关设置**不抬 z 序**（f56 的 RaiseBig(false) 已删除）——
+                // 大窗在「设置开着 / 没开」两种状态下的层级必须一模一样，见 §29。
                 if (Mode != "big" && SuspendRect.Width > 100)
                     SetWindowPos(form.Handle, IntPtr.Zero, SuspendRect.X, SuspendRect.Y, SuspendRect.Width, SuspendRect.Height, SWP_NOZORDER | SWP_NOACTIVATE);
                 if (Mode == "mini")
@@ -1260,7 +1258,17 @@ static class P
                     if (ownerAutoHidden) { W_("resumed by ui (owner hidden)"); return; }
                     ShowWindow(form.Handle, SW_SHOWNOACTIVATE); EnsureOverlay(); RaiseMini();
                 }
-                else { form.Opacity = 1; RaiseBig(false); FocusRdp(); }
+                else
+                {
+                    // f57：关设置也**不抬 z 序、不抢焦点**。f56 这里的 RaiseBig(false) 会把本来
+                    // 位于 DSH 之后的大窗拉到最前，导致「开设置 / 关设置」两种状态 z 序不一样，
+                    // 正是用户这次要消除的现象。只做 1% 幽灵复位 + 必要时的可见性兜底。
+                    form.Opacity = 1;
+                    if (Visible && !IsWindowVisible(form.Handle)) ShowWindow(form.Handle, SW_SHOWNOACTIVATE);
+                    // FocusRdp() 自带「前台不是大窗就直接 return」守卫 —— 不激活、不改 z 序，
+                    // 只在大窗本来就是前台时把键盘焦点交回 RDP 控件（Win 键等仍进子会话）。
+                    FocusRdp();
+                }
                 W_("resumed by ui");
             }
         }
@@ -2238,6 +2246,71 @@ static class P
         }
         catch { }
         Application.Exit();
+    }
+
+    /// <summary>f57：一次性只读诊断（不注入、不 Kill、不写注册表、不改任何状态）。
+    /// 用户报「浏览器在里面依旧打不开」，需要一个不刷屏的基线：宿主第一次真正进入
+    /// big 可见态时打一行，记录 msedge 在主会话 / 子会话各有多少个进程。
+    /// 判定含义：child>0 但用户看不到窗口 ⇒ 进程起了但窗口没建/被跨会话判定挡住；
+    /// child==0 ⇒ 子会话里根本没起来（profile 单例/启动即退）。
+    /// 注意：子会话进程的 MainWindowHandle 在宿主所在会话读出来恒为 0，是 API 限制，
+    /// 不代表「没有窗口」，所以这里只统计进程数，不统计 hwnd。</summary>
+    static bool edgeStateLogged;
+    static void LogEdgeStateOnce(string why)
+    {
+        if (edgeStateLogged) return;
+        edgeStateLogged = true;
+        try
+        {
+            int console = -1;
+            try { console = Process.GetCurrentProcess().SessionId; } catch { }
+            uint childId = 0;
+            int child = -1;
+            try { if (WTSGetChildSessionId(out childId)) child = (int)childId; } catch { }
+            int total = 0, inConsole = 0, inChild = 0, other = 0, titled = 0;
+            Process[] edges = Process.GetProcessesByName("msedge");
+            total = edges.Length;
+            for (int i = 0; i < edges.Length; i++)
+            {
+                Process ep = edges[i];
+                try
+                {
+                    int sid = -1;
+                    try { sid = ep.SessionId; } catch { }
+                    if (sid == console) inConsole++;
+                    else if (child > 0 && sid == child) inChild++;
+                    else other++;
+                    try { if (!string.IsNullOrEmpty(ep.MainWindowTitle)) titled++; } catch { }
+                }
+                catch { }
+                finally { try { ep.Dispose(); } catch { } }
+            }
+            // f57：+ 主会话 Edge 是否正拿着默认个人资料的独占锁（Chromium 的
+            // `<User Data>\lockfile`）。被占用 ⇒ 子会话里用同一份个人资料起的 msedge 拿不到锁，
+            // 会走「已有实例持有该资料」分支直接退出（跨会话无法把窗口交给主会话的实例），
+            // 用户看到的就是「在虚拟桌面里点 Edge 没反应」。只读探测：独占方式开一次、立刻关。
+            string lockState = "unknown";
+            try
+            {
+                string lockPath = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Microsoft", "Edge", "User Data", "lockfile");
+                if (!System.IO.File.Exists(lockPath)) lockState = "absent";
+                else
+                {
+                    using (var fs = new System.IO.FileStream(lockPath, System.IO.FileMode.Open,
+                        System.IO.FileAccess.Read, System.IO.FileShare.None)) { }
+                    lockState = "free";
+                }
+            }
+            catch (System.IO.IOException) { lockState = "HELD-by-running-browser"; }
+            catch (UnauthorizedAccessException) { lockState = "held-or-denied"; }
+            catch (Exception e) { lockState = "probe-" + e.GetType().Name; }
+            W_("edge state (" + why + "): total=" + total + " console(" + console + ")=" + inConsole
+               + " child(" + child + ")=" + inChild + " other=" + other + " titled=" + titled
+               + " defaultProfileLock=" + lockState);
+        }
+        catch (Exception e) { W_("edge state probe failed " + e.GetType().Name); }
     }
 
     /// <summary>
@@ -4607,48 +4680,28 @@ static class P
         catch { }
     }
 
-    /// <summary>f56/问题2（用户澄清）：窗口模式下打开 DSH 设置时，大窗**留在任务栏、保持
-    /// visible + Opacity=1**，但压到 DSH 主窗正后方（被设置面板挡住），不再浮在 DSH 之上。
-    /// 这推翻 f53 的 RaiseBigAboveOwner（抬到 DSH 之上）与 f52 的 SW_HIDE（从任务栏消失）。
-    /// 手法：SetWindowPos(form, dshOwner, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE) —— 只把
-    /// 大窗插到 DSH 之后，既不是 SW_HIDE（任务栏按钮还在、用户可从任务栏点回来），也不碰
-    /// HWND_TOPMOST / NOTOPMOST 两步抬序（那会跑到 DSH 上层，与本次要求相反）。
-    /// 保留 f52/A5：dshOwner==0 时 FindDshOwner；f52/A6：Opacity<0.9→1 防 1% 幽灵、
-    /// Visible && !IsWindowVisible → SW_SHOWNOACTIVATE；ownerGoneHidden 门；f55 性能：
-    /// 已紧贴 DSH 之后就不再写 z 序（只读 GetWindow 判定）。
-    /// f56/QA 微返工：suspended 期间**无条件**压到 DSH 之后，不再留「前台是自己就不压」
-    /// 的例外——那会让用户从任务栏点回大窗后每帧 return、大窗永久盖住设置面板，
-    /// 与用户「不要浮到 DSH 上层」的字面要求冲突。关设置后由 RaiseBig(false) 抬回前面。
-    /// full 模式沿用 f53 降级：只保证可见 + 不透明，z 序交给用户，不抢到设置前面。</summary>
-    static void ParkBigBehindOwner()
+    /// <summary>f57/问题3（用户最新澄清）：窗口模式下「设置开着」和「设置没开」时，大窗的
+    /// z 序 / 位置 / 任务栏状态必须**完全一样**——不压到 DSH 之后（f56 的 ParkBigBehindOwner）、
+    /// 不抬到 DSH 之上（f53）、不 SW_HIDE（f52）。窗口本来在任务栏、怎么摆就怎么摆。
+    /// 本函数只做两件与 z 序无关的兜底（原先 f56 的 ParkBigBehindOwner 里就有的两条）：
+    ///   1) Opacity &lt; 0.9 → 1（f52/A6：防启动段 0.01 的 1% 幽灵、保 RDP 不断连）；
+    ///   2) Visible 但被藏 → SW_SHOWNOACTIVATE（不激活、不写 z 序）。
+    /// 保留：ownerGoneHidden 门（f41-fix）；full 模式同样只保可见/不透明。
+    /// 已删除：所有 SetWindowPos / FindDshOwner / GetWindow 判定（大窗不再因设置改变层级）。</summary>
+    static void EnsureBigVisibleInSettings()
     {
         try
         {
             if (form == null || !form.IsHandleCreated) return;
             // f41-fix：与 RaiseBig 同一道门 —— owner 消失的防抖窗口里不要把大窗拉回来。
             if (ownerGoneHidden) return;
-            // f52/A5：窗口模式直接启动时 dshOwner 恒为 0（FindDshOwner 只在 mini 三处调用），
-            // 这里补一次查找（EnumWindows 仅未命中时跑，命中后零成本）。
-            if (dshOwner == IntPtr.Zero || !IsWindow(dshOwner)) FindDshOwner();
             // f52/A6：启动段 form.Opacity=0.01 是无条件设的；big+设置开着重启宿主这条路径
             // 不走 RestorePrepared/EnterBig 的 parked 复位，必须在此复位，否则大窗 RDP 不断连
             // 了却停在 1% 不透明度上——用户依旧看不见窗口。
             if (form.Opacity < 0.9) form.Opacity = 1;
-            // 兜底：万一之前某帧把窗藏了，这里确保它仍可见（不抢焦点）。
+            // 兜底：万一之前某帧把窗藏了，这里确保它仍可见（不抢焦点、不改 z 序）。
             // 只在 Visible（用户想显示）时做，圆点隐藏语义的 SW_HIDE 不能被这里翻回来。
             if (Visible && !IsWindowVisible(form.Handle)) ShowWindow(form.Handle, SW_SHOWNOACTIVATE);
-            // full（铺满工作区）模式沿用 f53 降级：不抢到设置前面，z 序交给用户。
-            if (WindowMode == "full") return;
-            // dshOwner 找不到时只做上面的可见/不透明兜底，不盲目压到最底（那才真看不见）。
-            if (dshOwner == IntPtr.Zero || !IsWindow(dshOwner)) return;
-            // f56/QA：这里刻意不判前台 —— suspended(=big+设置开着)期间必须无条件压到
-            // DSH 之后，用户从任务栏点回大窗也不会盖住设置面板；关设置后由
-            // SyncSuspend 的 RaiseBig(false) 抬回前面（no-activate，不抢焦点）。
-            // f55/perf：下一扇（z 序下方一扇）已是 form ⇒ 大窗已紧贴 DSH 之后，
-            // 跳过本帧 SetWindowPos。只读 GetWindow，不碰 topmost band。
-            if (GetWindow(dshOwner, GW_HWNDNEXT) == form.Handle) return;
-            // 核心：大窗压到 DSH 主窗正后方。NOACTIVATE 不抢焦点；无 SW_HIDE，任务栏按钮保留。
-            SetWindowPos(form.Handle, dshOwner, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         catch { }
     }
@@ -4691,6 +4744,8 @@ static class P
         // f27 fix 2: mode switch changes focus/visibility; drop any latched Alt/Win
         // whose key-up may never reach the hook, so the child cannot keep Alt held.
         ReleaseHeldKeys();
+        // f57：一次性只读基线（只在第一次进 big 时打一行，绝不刷屏）——见 LogEdgeStateOnce。
+        LogEdgeStateOnce("enter-big");
         if (animating) return;   // 两个方向同时触发时只认第一下
         // f54：模式切换 → 清空光标动画 + 丢弃旧坐标 + 重算比例（旧坐标不许残留）
         ResetCursorLayer();
@@ -4917,10 +4972,10 @@ static class P
             RaiseBig(false);
             FocusRdp();
         }
-        // f56/问题2：suspended(=big+设置开着)时压到 DSH 正后方（任务栏按钮保留、不 SW_HIDE，
-        // 避免断连/原问题复现），也不能抬到 DSH 之上（用户已否定该方向）；Visible==false
-        // 的圆点隐藏语义仍保留 SW_HIDE（故这里必须 && Visible，否则会把已隐藏的窗重新显示）。
-        else if (suspended && Visible) { ParkBigBehindOwner(); HideOverlay(); }
+        // f57/问题3：suspended(=big+设置开着)时**不改变 z 序**（不压到 DSH 之后、不抬到前面、
+        // 不 SW_HIDE），只做「可见 + 不透明」兜底；Visible==false 的圆点隐藏语义仍保留
+        // SW_HIDE（故这里必须 && Visible，否则会把已隐藏的窗重新显示）。
+        else if (suspended && Visible) { EnsureBigVisibleInSettings(); HideOverlay(); }
         else ShowWindow(form.Handle, SW_HIDE);
         SaveView();
         W_("big " + form.Bounds);
@@ -5121,7 +5176,19 @@ static class P
         // f56：虚拟光标换成用户提供的实心三角箭头 .cur（32/48/64 三尺寸、热点 (1,1)）。
         // 只改这一行即可换色；5 个文件都随包发布（tools\assets\cursors\）。
         const string CursorAsset = "blue.cur";
-        const int CursorHotspot = 1;                  // .cur 头里三帧热点均为 (1,1)
+        const int CursorHotspot = 1;                  // .cur 头里三帧热点均为 (1,1)，按 32px 档计
+        // f57：用户反馈「虚拟光标太大」。f56 按 uiScale（已被夹在 0.6~1.5）选帧，永远选
+        // 32px 档并以 32px 绘制；但大窗 640×360 显示 1920×1080 桌面时实际缩放只有
+        // ≈0.333，32px 箭头盖住的桌面内容相当于 96px，视觉上大 3 倍。
+        // 现在显示尺寸跟着「窗口/桌面真实缩放」走：target = clamp(round(32*realScale), 8, 48)。
+        //   · 大窗 640×360 / 1920×1080 → realScale 0.333 → 11px
+        //   · mini 320×180          → realScale 0.167 → 5.3 → 夹到 8px（保底可见）
+        //   · 1:1 全屏              → realScale 1.0    → 32px（与系统箭头一致）
+        // 源帧仍按 32/48/64 取「≥ target 的最小档」，由 DrawIconEx 降采样到 target：
+        // 缩小用大帧，边缘不发虚；放大不超 48px（不出现「巨型箭头」）。
+        const float CursorBaseSize = 32f;             // 与 .cur 32px 档一致的基准
+        const int CursorMinPx = 8;                    // mini 下限：再小就看不见了
+        const int CursorMaxPx = 48;                   // 上限：等于 48px 档，绝不放到 64
         static readonly int[] CursorSizes = { 32, 48, 64 };
         static readonly IntPtr[] cursorIcons = new IntPtr[3];
         static readonly bool[] cursorTried = new bool[3];
@@ -5407,29 +5474,44 @@ static class P
             PointF lp = cursor.ToLayer(cx, cy);
             float lx = lp.X;
             float ly = lp.Y + sink;                 // 点击按下相位：箭头轻下沉 1px
-            float ui = cursor.UiScale;
+            float ui = cursor.UiScale;              // 涟漪/滚动箭头仍用夹紧倍率（mini 上也看得见）
+            float real = cursor.RealScale;          // f57：光标本体跟真实缩放走（不夹 0.6）
             cursor.PaintFrame(delegate(Graphics g)
             {
                 for (int i = 0; i < ripples.Count; i++) DrawRipple(g, ripples[i], now, ui);
                 for (int i = 0; i < scrolls.Count; i++) DrawScroll(g, scrolls[i], now, ui);
-                if (arrowAlpha > 0.004f) DrawCursor(g, lx, ly, ui, arrowAlpha);
+                if (arrowAlpha > 0.004f) DrawCursor(g, lx, ly, ui, real, arrowAlpha);
             });
         }
 
-        /// <summary>f56/QA 微返工：ui 是显示缩放比（min(客户区/远端)，夹 0.6~1.5），不是 DPI
-        /// 倍率本身。按系统 DPI 档位就近选帧的保守版：100%(ui≈1.0)→32px、150%→48px、
-        /// 200%→64px；避免 1:1 时错选 48px 帧（比用户系统箭头大 1.5 倍）。
-        /// 加载与绘制共用此函数，杜绝两处阈值漂移。</summary>
-        static int CursorFrameIndex(float ui)
+        /// <summary>f57：目标显示像素 = clamp(round(32 * realScale), 8, 48)。
+        /// realScale 是 CursorOverlay 里 UpdateScale 的 sc = min(客户区/桌面) —— 未经
+        /// 0.6~1.5 夹紧的真实缩放。窗口越大/桌面越大，箭头按比例变小；1:1 时正好 32px。
+        /// realScale 异常（≤0 / NaN）时按 1:1 处理，绝不返回 0 让光标消失。</summary>
+        static int CursorTargetPx(float realScale)
         {
-            return ui < 1.25f ? 0 : (ui < 1.75f ? 1 : 2);
+            float s = realScale;
+            if (!(s > 0f) || float.IsNaN(s) || float.IsInfinity(s)) s = 1f;
+            int px = (int)Math.Round(CursorBaseSize * s);
+            if (px < CursorMinPx) px = CursorMinPx;
+            if (px > CursorMaxPx) px = CursorMaxPx;
+            return px;
+        }
+
+        /// <summary>f57：源帧仍按 32/48/64 三档，取「≥ targetPx 的最小档」—— 缩小时用大帧
+        /// 降采样（边缘不发虚），1:1（32px）走 32px 档，与 f56 的 100% 行为一致。
+        /// 加载（LoadImage 选帧）与绘制（DrawIconEx 目标框）共用此函数，杜绝两处漂移。</summary>
+        static int CursorFrameIndex(int targetPx)
+        {
+            if (targetPx <= CursorSizes[0]) return 0;
+            if (targetPx <= CursorSizes[1]) return 1;
+            return 2;
         }
 
         /// <summary>读取并缓存用户 .cur 素材（LoadImage 直接从多尺寸 .cur 挑最合适的帧，
         /// 保留 32bpp alpha 与 (1,1) 热点）。失败时回退到内置 GDI+ 箭头，不让光标消失。</summary>
-        static IntPtr GetCursorIcon(float ui)
+        static IntPtr GetCursorIcon(int idx)
         {
-            int idx = CursorFrameIndex(ui);
             if (cursorTried[idx]) return cursorIcons[idx];
             cursorTried[idx] = true;
             try
@@ -5467,19 +5549,22 @@ static class P
             }
         }
 
-        static void DrawCursor(Graphics g, float x, float y, float ui, float alpha)
+        static void DrawCursor(Graphics g, float x, float y, float ui, float realScale, float alpha)
         {
-            IntPtr h = GetCursorIcon(ui);
+            // f57：显示尺寸跟真实缩放走；源帧取「≥ target 的最小档」，再把该帧缩到 target。
+            int target = CursorTargetPx(realScale);
+            IntPtr h = GetCursorIcon(CursorFrameIndex(target));
             if (h == IntPtr.Zero)
             {
                 DrawArrow(g, x, y, ui, alpha);      // 资源缺失/加载失败：保留旧箭头兜底
                 return;
             }
-            int size = CursorSizes[CursorFrameIndex(ui)];   // 与加载共用同一档位，避免尺寸/资源不一致
-            // 热点 (1,1) 对齐到逻辑坐标：光标尖端落在 (x,y)，不偏几十像素。
-            int px = (int)Math.Round(x - CursorHotspot);
-            int py = (int)Math.Round(y - CursorHotspot);
-            cursor.DrawCursorIcon(h, size, px, py, alpha);
+            // 热点：素材头是 32px 档的 (1,1)。缩到 target 后按同一比例映射，箭头尖端
+            // 仍然落在逻辑目标点（32px 时恰好仍是 1px，与 f56 完全一致；11px 时 0.34px）。
+            float hot = CursorHotspot * (target / CursorBaseSize);
+            int px = (int)Math.Round(x - hot);
+            int py = (int)Math.Round(y - hot);
+            cursor.DrawCursorIcon(h, target, px, py, alpha);
         }
 
         static void DrawArrow(Graphics g, float x, float y, float ui, float alpha)
@@ -6198,6 +6283,9 @@ class CursorOverlay : Form
     bool scaleValid;
     float scaleX = 1f, scaleY = 1f, offX, offY;
     float uiScale = 1f;
+    // f57：未经 0.6~1.5 夹紧的真实缩放（UpdateScale 里的 sc = min(客户区/桌面)）。
+    // 光标本体尺寸跟它走：大窗 640×360 显示 1920×1080 → 0.333 → 32*0.333 ≈ 11px。
+    float realScale = 1f;
 
     // ---- 离屏画布（DIB section 支撑的 Bitmap：每帧只 Clear + 画 + UpdateLayeredWindow）----
     Bitmap frameBmp;
@@ -6244,6 +6332,16 @@ class CursorOverlay : Form
     }
 
     public float UiScale { get { return uiScale; } }
+
+    /// <summary>f57：真实显示缩放（不夹 0.6~1.5）。光标本体的显示尺寸按它换算。</summary>
+    public float RealScale
+    {
+        get
+        {
+            if (!scaleValid) UpdateScale();
+            return realScale;
+        }
+    }
 
     /// <summary>桌面像素 → 覆盖层客户区坐标（mini / big 共用同一套 min() + 居中公式）。</summary>
     public PointF ToLayer(float x, float y)
@@ -6292,6 +6390,9 @@ class CursorOverlay : Form
         offX = (cw - dw * scaleX) / 2f;                           // 等比时 = 居中留黑边
         offY = (ch - dh * scaleY) / 2f;
         float sc = Math.Min(scaleX, scaleY);
+        // f57：夹紧前的真实缩放留给光标本体算显示尺寸（CursorAnim.CursorTargetPx）。
+        // sc 恒 > 0（cw/ch/dw/dh 下限均为 1），这里再加一道保险，绝不传 0 出去。
+        realScale = sc > 0f ? sc : 1f;
         uiScale = sc < 0.6f ? 0.6f : (sc > 1.5f ? 1.5f : sc);     // 绘制倍率夹紧：mini 上也看得见
         scaleValid = true;
     }
@@ -6377,7 +6478,10 @@ class CursorOverlay : Form
 
     /// <summary>f56：把真实 .cur 光标画进 layered 窗体的 32bpp 主画布。
     /// DrawIconEx 保留 .cur 的 alpha；再用 AlphaBlend(AC_SRC_ALPHA) 施加淡出 alpha，
-    /// 沿已有 UpdateLayeredWindow / Blit 通路上屏（不引入 topmost、不改点击穿透）。</summary>
+    /// 沿已有 UpdateLayeredWindow / Blit 通路上屏（不引入 topmost、不改点击穿透）。
+    /// f57：size 现在是「目标显示像素」（8~48，见 CursorTargetPx），不是源帧尺寸 ——
+    /// DrawIconEx 的 cx/cy 传 size/size，把选中的 32/48/64 源帧缩到目标尺寸；
+    /// 中转位图也按 size 重建，缩小时不会失真、放大时不会溢出箭头框。</summary>
     public void DrawCursorIcon(IntPtr hCursor, int size, int x, int y, float alpha)
     {
         if (hCursor == IntPtr.Zero || frameG == null || size < 8) return;
@@ -6397,7 +6501,9 @@ class CursorOverlay : Form
             IntPtr srcDc = iconG.GetHdc();
             try
             {
-                DrawIconEx(srcDc, 0, 0, hCursor, 0, 0, 0, IntPtr.Zero, DI_NORMAL);
+                // f57：cx/cy = size/size（原来传 0 = 按系统光标尺寸原样画，尺寸不可控）。
+                // 源帧（32/48/64）在这里被缩到目标显示像素，缩小时是降采样，不发虚。
+                DrawIconEx(srcDc, 0, 0, hCursor, size, size, 0, IntPtr.Zero, DI_NORMAL);
                 frameG.Flush(FlushIntention.Sync);
                 IntPtr dstDc = frameG.GetHdc();
                 try
