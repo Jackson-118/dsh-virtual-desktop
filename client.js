@@ -835,6 +835,8 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             lastLeft: null, lastTop: null,
             // f43-A: 「后台任务 N」避让状态，仅用于一次性诊断日志。
             bgTaskActive: false,
+            // f59: 硬下限一次性诊断闸门（首次触发打一行，胶囊消失时复位）。
+            floorLogged: false,
             // f46: 最终落位目标的稳定值（量化+滞回后）；transition 只追这一个目标。
             stableTarget: null
           }
@@ -1181,6 +1183,14 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
              无论上游算出什么目标，圆点每帧最多左移 60px，任何失控最多表现为
              几帧快速滑行后停住，绝不会瞬移消失。 */
           const BG_MAX_LEFT_STEP = 60
+          /* f59/问题A：硬下限。真机两次截图（含本轮用户重发的两张）像素完全一致——
+             圆点 left=1006、可见胶囊 left=1095，净空 65px（期望 10px），与 §29 对 f56
+             的判读一字不差；本轮 dot-diag(20:33) 又恰好是「无后台任务」态，无法直接判读
+             f57 是否真的到位。与其继续猜是哪一步把圆点推远，这里给 mode=1 加一道最终
+             兜底：无论 probe/neighbor/avoid 哪一步算错，圆点 left 都不低于可见胶囊左缘
+             减「圆点宽 + 净空 + 6px 容差」（≈ pill.left-40），从结果上封死「跑老远」。
+             这不是新机制，只是给 f44/f57 已算出的目标加一条 Math.max 下界。 */
+          const BG_FLOOR_SLACK = 6
           let bgProbe = { at: -Infinity, hit: null }
           let obstacleCache = { at: -Infinity, els: [], list: [] }
 
@@ -1279,6 +1289,8 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             // f47: 标签真的消失后丢弃探测缓存与稳定目标，下次出现走全新一次探测/落位。
             bgProbe = { at: -Infinity, hit: null }
             dot.stableTarget = null
+            // f59: 胶囊收窄/消失后复位兜底日志闸门，下次再出现还能打一行诊断。
+            dot.floorLogged = false
             try { console.debug('[dvd] dot avoid background tasks: cleared -> restore anchor') } catch {}
           }
 
@@ -1960,6 +1972,32 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             if (dot.lastLeft != null && left < dot.lastLeft - BG_MAX_LEFT_STEP) {
               left = dot.lastLeft - BG_MAX_LEFT_STEP
             }
+            /* f59/问题A：最终硬下限（上面所有步骤之后、稳定化之前）。mode=1 时圆点
+               必须贴可见胶囊左缘；任何上游误算都不许把它推到 pill.left-40 以左。
+              有真实左邻时跳过本兜底（那时「挪到左邻左边」是正确落位，强制下限反而会压住
+             左邻）。right 方向不设限，胶囊消失回锚点原位仍是一帧到位。 */
+            if (mode === 1 && avoid && avoid.pillEl && avoid.pillEl.isConnected &&
+                !(avoid.neighborEl && avoid.neighborEl.isConnected)) {
+              try {
+                const pr = avoid.pillEl.getBoundingClientRect()
+                if (pr.width > 0 && pr.height > 0) {
+                  const floor = Math.round(pr.left - DVD_DOT_SIZE - dotClearance() - BG_FLOOR_SLACK)
+                  if (left < floor) {
+                    // 一次性诊断（只在真正触发兜底那帧打，不刷屏）：给出胶囊/目标/兜底后
+                    // 三个 left，下一轮真机若仍跑远，发这一行即可定位是哪一步误算。
+                    if (dot.floorLogged !== true) {
+                      dot.floorLogged = true
+                      try {
+                        console.debug('[dvd] dot f59 floor: pill.left=' + Math.round(pr.left) +
+                          ' preFloor=' + Math.round(left) + ' floor=' + floor +
+                          ' clearance=' + dotClearance())
+                      } catch {}
+                    }
+                    left = floor
+                  }
+                }
+              } catch {}
+            }
             // f46 保留的稳定化：兜底之后再做一次统一量化（2px 网格 + 6px 滞回），
             // 把探测节点摇摆和障碍缓存刷新的几像素差异都挡在 style 写入之前。
             const stable = stabilizeDotTarget(left, top, mode)
@@ -2252,7 +2290,11 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                     className: String(nEl.className || '').slice(0, 80),
                     rect: rectOut(nEl.getBoundingClientRect())
                   } : null,
-                  expectLeft: Math.round(pr.left - DVD_DOT_SIZE - dotClearance())
+                  expectLeft: Math.round(pr.left - DVD_DOT_SIZE - dotClearance()),
+                  // f59/问题A：可核对的 f59 硬下限 + 是否真的触发过兜底。真机若仍跑远，
+                  // 对比 floorLeft 与 circle.rect.left 即可判断兜底是否生效。
+                  floorLeft: Math.round(pr.left - DVD_DOT_SIZE - dotClearance() - BG_FLOOR_SLACK),
+                  floorFired: dot.floorLogged === true
                 }
               }, null),
               circle: wrap(() => {

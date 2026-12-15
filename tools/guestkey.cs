@@ -13,7 +13,10 @@ static class GuestKey
     // f41-T03a 构建版本戳：宿主把同一串写进 %APPDATA%\dsh-virtual-desktop\guestkey.version，
     // guestkey.log 启动行可见，用来判断子会话里跑的是不是带自动化命令的新版
     //（旧版对新命令静默忽略，靠 PING 探活 + 版本戳定位"没生效"）。
-    const string BuildTag = "f43-killapps";
+    // f59/问题C：新增 EDGE 命令（子会话内启动独立 profile 的 Edge）→ 版本戳升级。
+    // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
+    // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
+    const string BuildTag = "f59-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -142,6 +145,7 @@ static class GuestKey
     //     KD <vk>             虚拟键按下
     //     KU <vk>             虚拟键抬起
     //     KILLAPPS            f43 退出清理：结束本会话用户应用，回一行 KILLAPPS_DONE N
+    //     EDGE                f59 启动独立 profile 的 Edge（子会话内 Process.Start）
     //   未知命令只记日志、不注入，与旧版 guestkey 的静默忽略语义一致。
     // ==================================================================
 
@@ -385,6 +389,58 @@ static class GuestKey
     }
 
     /// <summary>
+    /// f59/问题C：子会话里启动一份带**独立个人资料**的 Edge。
+    /// 真因（f57 §29.4 证据链）：主会话 Edge 持有默认 User Data\lockfile 的独占锁，
+    /// 子会话（同一 Windows 用户、不同 session）里点 Edge 拿不到锁 → Chromium 的
+    /// ProcessSingleton 跨会话找不到消息窗口 → 静默退出，表现为「打不开」。
+    /// 带 --user-data-dir=&lt;LOCALAPPDATA&gt;\EdgeVD 就是另一份 profile / 另一把锁，
+    /// 与真实桌面的 Edge 完全隔离，永不抢锁；--no-first-run 跳过首次运行向导。
+    ///
+    /// 关键点：本进程跑在子会话里，Process.Start 起的浏览器**天然属于子会话**，
+    /// 用户真实桌面的 Edge 一个字节都不碰。路径只从 Environment / 固定安装路径读取，
+    /// 不接受管道参数，杜绝命令注入。启动失败只记日志，绝不让管道处理器抛异常退出。
+    /// </summary>
+    static void DoOpenEdge()
+    {
+        try
+        {
+            // 1) 解析 msedge.exe：只用文件系统路径（§29.4 已在 App Paths 核实到
+            //    C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe）。
+            //    刻意不引 Microsoft.Win32.Registry —— 保持本文件既有 /r: 引用集不变，
+            //    避免「改了引用却没法实编验证」的风险（csc 在本机被安全策略拦截）。
+            string exe = "";
+            string[] cands = new string[] {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    "Microsoft", "Edge", "Application", "msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "Microsoft", "Edge", "Application", "msedge.exe")
+            };
+            foreach (string c in cands)
+            {
+                if (!string.IsNullOrEmpty(c) && File.Exists(c)) { exe = c; break; }
+            }
+            if (exe.Length == 0) { Log("automation EDGE failed: msedge.exe not found"); return; }
+
+            // 2) 独立 profile 目录：%LOCALAPPDATA%\EdgeVD（子会话与主桌面同用户 → 同一路径，
+            //    但和默认 Microsoft\Edge\User Data 是两份，互不抢锁）。
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(local)) { Log("automation EDGE failed: no LOCALAPPDATA"); return; }
+            string profile = Path.Combine(local, "EdgeVD");
+            try { Directory.CreateDirectory(profile); } catch (Exception de) { Log("automation EDGE mkdir warn " + de.Message); }
+
+            // 3) 启动：UseShellExecute=true 让 Windows 正常创建子会话进程（与用户 Win+R
+            //    敲命令等价）；参数全部是常量，只有 profile 路径来自本机环境。
+            var psi = new ProcessStartInfo(exe, "--user-data-dir=\"" + profile + "\" --no-first-run");
+            psi.UseShellExecute = true;
+            psi.WorkingDirectory = local;
+            Process started = Process.Start(psi);
+            Log("automation EDGE started pid=" + (started != null ? started.Id.ToString() : "?") +
+                " exe=" + exe + " profile=" + profile);
+        }
+        catch (Exception e) { Log("automation EDGE failed " + e.GetType().Name + " " + e.Message); }
+    }
+
+    /// <summary>
     /// 自动化命令分发入口。只处理 f41 新增命令；PING 保持"无副作用"语义（仅记存活），
     /// 其余未知命令只记日志不注入。
     /// </summary>
@@ -466,6 +522,13 @@ static class GuestKey
                 DoKillApps();
                 break;
 
+            case "EDGE":
+                // f59/问题C：在子会话内用独立个人资料启动 Edge —— 绕开主会话 Edge
+                // 对默认 User Data\lockfile 的跨会话独占锁。无参数、无用户输入，
+                // 路径一律由本进程环境推导，绝不拼外部文本进命令行。
+                DoOpenEdge();
+                break;
+
             case "PING":
                 // 既有探活命令：零副作用（不注入任何输入），仅落一行存活日志方便排障
                 Log("automation PING alive");
@@ -487,7 +550,8 @@ static class GuestKey
         {
             if (!created) { Log("already running session " + me); return; }
             Log("start session " + me + " console " + console);
-            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,PING");
+            // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
+            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,PING");
             while (true)
             {
                 try

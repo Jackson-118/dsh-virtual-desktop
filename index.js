@@ -231,7 +231,23 @@ function readUi() {
 // f40 删 diag），宿主 CheckUi 也从不读取这两个字段，属于死代码；ui.json 只保留宿主实际消费的几何键。
 function writeUi({ mode, rect, area, reset }) {
   const cur = readUi() ?? {}
-  const view = mode === 'big' || mode === 'mini' ? mode : (cur.mode ?? readView())
+  // f59/问题B③：修复「关设置 → 大窗弹回小窗」。
+  // 根因：mini→big 是宿主侧的 ⤢（ExpandMini→EnterBig），只会写 view.json，
+  // 不写 ui.json；ui.json.mode 因此一直停在 'mini'。此后前端任何一次「只带 area」
+  // 的 /view（syncArea 40ms、开关设置引起的 DSH 客户区变化）都会经
+  // writeUi 以 cur.mode='mini' 重写 ui.json，宿主 CheckUi() 见戳变化 +
+  // mode('mini') != Mode('big') 就调 EnterMini —— 这就是「叉掉设置大窗变小窗」。
+  // 修法：没有显式 mode 时，优先用宿主的**实时** status.mode（status.json 由宿主
+  // 每轮 Poll 写入，权威）；宿主没跑才退回 cur.mode/readView。显式 mode 仍最高优先，
+  // 所以用户主动的形态切换（设置里的窗口模式、首次打开）行为一字未变。
+  let liveMode = null
+  if (mode !== 'big' && mode !== 'mini') {
+    try {
+      const live = readStatus()
+      if (live?.running && (live.mode === 'big' || live.mode === 'mini')) liveMode = live.mode
+    } catch {}
+  }
+  const view = mode === 'big' || mode === 'mini' ? mode : (liveMode ?? cur.mode ?? readView())
   const next = {
     mode: view,
     ax: Number(area?.x ?? cur.ax ?? 0),
@@ -1039,7 +1055,7 @@ export function apply(ctx) {
   })))
 
   /* ---------------------------------- f41/功能C：子会话自动化工具集
-     6 个工具全部走同一条链路：写 %TEMP%\vd\vd-cmd.json →（宿主 Poll 200ms 消费）
+     f59：新增第 7 个工具 vd_open_edge。全部走同一条链路：写 %TEMP%\vd\vd-cmd.json →（宿主 Poll 200ms 消费）
      → dsvd_input 管道 → guestkey.exe 在**子会话内** SendInput → vd-result.json 回执。
      注入只发生在隔离的虚拟桌面子会话里：用户真实桌面的焦点、鼠标、键盘都不动，
      所以描述文案统一明确这一点（避免模型以为自己在操作用户本人的电脑）。 */
@@ -1223,6 +1239,33 @@ export function apply(ctx) {
         const out = await sendCommand('hotkey', { keys })
         if (!out.ok) return { ok: false, text: automationErrorText(out) }
         return { ok: true, text: '已在虚拟桌面里按下 ' + keys + '（抬起顺序相反）。真实电脑没有收到这个快捷键。' }
+      })
+    },
+  })))
+
+  /* f59/问题C：在虚拟桌面里一键打开 Edge（独立个人资料）。
+     用户原话：「在虚拟桌面里面打不开浏览器，直接把这个嵌入到虚拟桌面里面
+     msedge --user-data-dir=%LOCALAPPDATA%\EdgeVD --no-first-run」。
+     真因（f57 §29.4）：主会话 Edge 独占默认 User Data\lockfile，子会话同用户不同
+     session 拿不到锁 → 静默退出。走同一条 vd_* 队列 → 宿主 edge op → guestkey
+     在子会话内 Process.Start，带独立 EdgeVD profile，不与真实桌面 Edge 抢锁。
+     前置：guestkey.cs 已升级到 f59-edge，用户需重登一次子会话；旧 guestkey 会
+     静默忽略 EDGE（回执仍 ok，但窗口不会出）——文案里如实提示这一点。 */
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_open_edge',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里打开 Microsoft Edge 浏览器。使用独立个人资料 %LOCALAPPDATA%\\EdgeVD，因此即使你真实桌面的 Edge 正开着也能打开，不会抢它的个人资料锁，也不会影响真实电脑上的任何窗口。',
+    parameters: {},
+    output: vdOutput,
+    async execute() {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      return serialize(async () => {
+        const out = await sendCommand('edge', {})
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        return {
+          ok: true,
+          text: '已请求在虚拟桌面里用独立个人资料（%LOCALAPPDATA%\\EdgeVD）启动 Edge；它不会和你真实桌面的 Edge 抢锁。若在虚拟桌面里没看到 Edge 窗口，多半是子会话里的输入代理还是旧版：把虚拟桌面重登一次（退出再进）后重试即可。',
+        }
       })
     },
   })))

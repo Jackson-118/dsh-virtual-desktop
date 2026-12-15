@@ -113,7 +113,8 @@ static class P
     static string DeployedGuestKey = Path.Combine(DeployDir, "guestkey.exe");
     static string GuestKeyVersionFile = Path.Combine(DeployDir, "guestkey.version");
     // 必须与 tools/guestkey.cs 的 BuildTag 一字不差（guestkey.log 启动行可 grep 到）。
-    const string GuestKeyBuildTag = "f43-killapps";
+    // f59/问题C：新增 EDGE 命令，tag 升到 f59-edge；子会话需重登一次才会加载新 guestkey。
+    const string GuestKeyBuildTag = "f59-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -1953,6 +1954,21 @@ static class P
 
             if (mode != Mode)
             {
+                /* f59/问题B③：兜底守住 big 模式不被 ui.json 的陈旧 mode 弹回 mini。
+                   mini→big 是宿主侧 ⤢（ExpandMini→EnterBig）触发，view.json 已是 big，
+                   但 ui.json.mode 可能仍停在 mini；前端开关设置时一次「只带 area」的
+                   /view 会把这个陈旧 mini 重写进 ui.json，CheckUi 见戳变化就误判为
+                   「用户要切 mini」。index.js 的 writeUi 已从源头优先用实时 status.mode，
+                   这里再加一道宿主侧闸：suspended 刚解除（正在关设置）或大窗仍可见有
+                   效时，忽略发往 mini 的陈旧切换；用户真正主动切 mini（点 X / 双击标题
+                   栏 / 设置里明确选小屏）都走 EnterMini 直调，不经这条 ui.json 路径，
+                   所以不会被误拦。 */
+                if (Mode == "big" && mode == "mini" && form != null && form.IsHandleCreated &&
+                    Visible && IsWindowVisible(form.Handle))
+                {
+                    W_("ui switch ignored: big->mini stale ui.json mode (settings close race)");
+                    return;
+                }
                 W_("ui switch " + Mode + " -> " + mode);
                 // f25/C: reset:true 表示前端显式给了小屏矩形（设置里打开、首次摆位等），
                 // 这一次切 mini 必须按给定的矩形，不能被「从大窗缩回按 owner+偏移重算」覆盖。
@@ -3684,6 +3700,7 @@ static class P
     //     M nx ny / MC nx ny b / MD nx ny b / MU nx ny b / W nx ny d
     //     TX <utf8 文本> / KD vk / KU vk / PING
     //     KILLAPPS（f43，仅 OwnerExitWatchdog 4s 出口使用，带 KILLAPPS_DONE N 确认）
+    //     EDGE（f59，问题C：子会话内启动 --user-data-dir=%LOCALAPPDATA%\EdgeVD 的 Edge）
     //   坐标：工具发「子会话像素」，宿主换算成 0~65535 归一化绝对值再下发。
     // ==================================================================
 
@@ -3801,6 +3818,14 @@ static class P
 
             case "ping":
                 batches.Add(new string[] { "PING" });
+                break;
+
+            case "edge":
+                // f59/问题C：vd_open_edge → 一条 EDGE 行 → guestkey 在子会话内
+                // Process.Start("msedge.exe", "--user-data-dir=<LOCALAPPDATA>\EdgeVD --no-first-run")。
+                // 无参数、无坐标换算；走既有 PING 探活合并 + 回执链路（不新开管道）。
+                // 注意：guestkey.cs 已改 → tag f59-edge → 子会话需重登一次才生效。
+                batches.Add(new string[] { "EDGE" });
                 break;
 
             default:
@@ -5204,14 +5229,20 @@ static class P
         // f57：用户反馈「虚拟光标太大」。f56 按 uiScale（已被夹在 0.6~1.5）选帧，永远选
         // 32px 档并以 32px 绘制；但大窗 640×360 显示 1920×1080 桌面时实际缩放只有
         // ≈0.333，32px 箭头盖住的桌面内容相当于 96px，视觉上大 3 倍。
-        // 现在显示尺寸跟着「窗口/桌面真实缩放」走：target = clamp(round(32*realScale), 8, 48)。
+        // 现在显示尺寸跟着「窗口/桌面真实缩放」走：target = clamp(round(32*realScale), 10, 48)。
+        // 即「光标在虚拟屏幕里盖住的桌面像素数」在三种形态下基本一致（1:1 时恰好 32 个），
+        // 而不是永远画 32 个屏幕像素——后者在缩小后的画面里会显得大 3~6 倍，影响观感。
         //   · 大窗 640×360 / 1920×1080 → realScale 0.333 → 11px
-        //   · mini 320×180          → realScale 0.167 → 5.3 → 夹到 8px（保底可见）
+        //   · mini 320×180          → realScale 0.167 → 5.3 → 夹到 10px（保底可见）
         //   · 1:1 全屏              → realScale 1.0    → 32px（与系统箭头一致）
+        // f59/追加需求1：mini 保底 8 → 10 —— 8px 在 320×180 的小窗里偏小、不易看清，
+        // 10px 保证看得见又不过大；大窗(11)/1:1(32) 是纯比例值，不受下限影响，三态
+        // 仍是三个不同尺寸（10 / 11 / 32），不是「一直都是一个大小」。
         // 源帧仍按 32/48/64 取「≥ target 的最小档」，由 DrawIconEx 降采样到 target：
         // 缩小用大帧，边缘不发虚；放大不超 48px（不出现「巨型箭头」）。
+        // 64 档当前不会被选中（target 上限 48、48 档恰好 1:1 最清晰）——保留作素材，无害。
         const float CursorBaseSize = 32f;             // 与 .cur 32px 档一致的基准
-        const int CursorMinPx = 8;                    // mini 下限：再小就看不见了
+        const int CursorMinPx = 10;                   // f59：mini 下限 8→10，保底可见但不过大
         const int CursorMaxPx = 48;                   // 上限：等于 48px 档，绝不放到 64
         static readonly int[] CursorSizes = { 32, 48, 64 };
         static readonly IntPtr[] cursorIcons = new IntPtr[3];
@@ -5508,9 +5539,11 @@ static class P
             });
         }
 
-        /// <summary>f57：目标显示像素 = clamp(round(32 * realScale), 8, 48)。
+        /// <summary>f59/追加需求1：目标显示像素 = clamp(round(32 * realScale), 10, 48)。
         /// realScale 是 CursorOverlay 里 UpdateScale 的 sc = min(客户区/桌面) —— 未经
         /// 0.6~1.5 夹紧的真实缩放。窗口越大/桌面越大，箭头按比例变小；1:1 时正好 32px。
+        /// 语义 = 光标盖住的「虚拟桌面像素」数基本恒定（跟着虚拟屏幕走），不是固定屏幕像素。
+        /// 三态：mini 320×180→10px（下限）、大窗 640×360→11px、1:1→32px。
         /// realScale 异常（≤0 / NaN）时按 1:1 处理，绝不返回 0 让光标消失。</summary>
         static int CursorTargetPx(float realScale)
         {
