@@ -3,7 +3,7 @@
 DSH（DeepSeek Harness）的「第二块屏幕」：用 Windows 自己的**子会话**（`ConnectToChildSession`）开出第二个桌面——同一块磁盘、同一套已装软件、同一批原位图标、同一套用户配置。画面由本机 RDP 控件 `MsTscAx` 实时渲染，鼠标键盘直接进子会话，主桌面照样能切回来。
 
 - 仓库：<https://github.com/Jackson-118/dsh-virtual-desktop>
-- 版本：`0.5.22`（宿主 `0.5.22f54`）· License：MIT
+- 版本：`0.5.22`（宿主 `0.5.22f58`）· License：MIT
 
 ## 特性一览
 
@@ -25,7 +25,7 @@ DSH（DeepSeek Harness）的「第二块屏幕」：用 Windows 自己的**子�
    %USERPROFILE%\.dsh\profiles\desktop\node_modules\@manbaout-08\dsh-virtual-desktop
    ```
 
-2. 确认 `tools\` 里带有可执行文件：`dsvd.exe`（宿主）、`guestkey.exe`（子会话输入代理）、`credwpf.exe`（登录框）、`layout.exe`（备用图标布局工具）、`dsh.ico`。
+2. 确认 `tools\` 里带有可执行文件：`dsvd.exe`（宿主）、`guestkey.exe`（子会话输入代理）、`credwpf.exe`（登录框）、`layout.exe`（备用图标布局工具）、`dsh.ico`（**f58 起宿主不再使用**，文件保留只为回滚）。
 3. 重启 DSH（或在插件页启用/重载）。打开「设置（Ctrl+,）→ 左栏底部 → 虚拟桌面」。
 
 > 环境：Windows 10/11 x64；编译脚本使用系统自带的 .NET Framework 4.x `csc.exe`，运行时不需要额外装依赖。
@@ -44,7 +44,7 @@ DSH（DeepSeek Harness）的「第二块屏幕」：用 Windows 自己的**子�
    - 小→大、大→小都有快照缩放动画；放大结束时大窗标题栏以约 140ms 的"卷帘"摊开出现。
 5. 设置页下半部分是性能选项：画质（高清/均衡/流畅）、进程优先级、窗口模式（窗口/全屏），点「应用」重启宿主生效。
 
-## 交互规则（f54 当前行为）
+## 交互规则（f58 当前行为）
 
 ### 圆点（顶栏「更多操作 ⋮」左边）
 
@@ -163,12 +163,12 @@ AI 调用 `vd_move` / `vd_click` / `vd_scroll` 时，虚拟桌面窗口里会同
 index.js                插件宿主半边：路由 + vd_* 工具注册 + 启停 dsvd
 client.js               前端：设置页「虚拟桌面」页签、顶栏圆点、小屏/大窗切换与跟随
 tools/dsvd.exe          子会话宿主（WinForms + MsTscAx）：连接/窗口/动画/自动化
-tools/dsvd.cs           宿主源码（当前 f54，~6319 行）
+tools/dsvd.cs           宿主源码（当前 f58，~6646 行）
 tools/guestkey.exe/.cs  子会话输入代理：命名管道 dsvd_input → SendInput
 tools/credwpf.exe/.cs   登录框（WPF，圆角白底，CapsLock 提示）
 tools/layout.exe/.cs    图标坐标 capture/apply（备用）
-tools/dsh.ico           DSH 鲸鱼图标（窗口与任务栏共用）
-tools/build-fixes-f54.cmd  当前版的编译+部署脚本（参考用，按本机路径改）
+tools/dsh.ico           DSH 鲸鱼图标（**f58 起宿主窗口不再显示鲸鱼图标**：`UseDshIcon=false`，不设 form.Icon / 不 WM_SETICON / exe 不嵌 ico；**任务栏仍与 DSH 合并**，AUMID 未改；文件保留仅供回滚）
+tools/build-fixes-f58.cmd  当前版的编译+部署脚本（参考用，按本机路径改）
 tools/f53-virtual-cursor-design.md  虚拟鼠标覆盖层设计文档
 tools/f53-balance.cjs   括号平衡检查工具（C# 源码自检）
 docs/                   架构图与 f41 设计文档
@@ -176,13 +176,13 @@ docs/                   架构图与 f41 设计文档
 
 ## 从源码构建
 
-宿主是单个 C# 文件，用 .NET Framework 自带的 `csc.exe` 编译即可（参考 `tools/build-fixes-f54.cmd`）：
+宿主是单个 C# 文件，用 .NET Framework 自带的 `csc.exe` 编译即可（参考 `tools/build-fixes-f58.cmd`）：
 
 ```bat
 :: 1) 关掉 DSH，并确认任务管理器里没有 dsvd.exe（否则文件被锁，复制会失败）
-:: 2) 编译宿主
+:: 2) 编译宿主（f58 起不要再带 /win32icon:dsh.ico，exe 不再嵌鲸鱼图标）
 "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe ^
-  /out:dsvd.exe /win32icon:dsh.ico ^
+  /out:dsvd.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll dsvd.cs
 :: 3) 编译输入代理（只有改了 guestkey.cs 才需要；必须同时升级 BuildTag）
 "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:guestkey.exe guestkey.cs

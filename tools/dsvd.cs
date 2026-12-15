@@ -364,10 +364,21 @@ static class P
 
 
     // 跟 DSH 用同一个 AppUserModelID：任务栏里跟 DSH 合成一个按钮（悬停出缩略图），
-    // 图标也用 DSH 那套，不再单独占一格。
+    // 不再单独占一格。
+    // f58：用户要求「虚拟桌面这个子线程的图标，直接把图标去掉」—— 宿主窗口/进程**不再**
+    // 使用 dsh.ico（鲸鱼）：任务管理器「应用」里 DeepSeek Harness 展开后的那个子项（dsvd.exe）
+    // 不再贴鲸鱼图标。**保留** SetCurrentProcessExplicitAppUserModelID(HostAumid)：任务栏仍与
+    // DSH 合并（用户只要去掉重复图标，不要改任务栏分组行为）。AUMID 与图标是两件事 ——
+    // 之前注释里「图标也用 DSH 那套」那句已随 f58 作废。
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
     static extern void SetCurrentProcessExplicitAppUserModelID(string appId);
     const string HostAumid = "electron.app.DeepSeek Harness";
+    /* f58：图标总开关（一行可回滚）。
+         false = 不加载 dsh.ico、不设 form.Icon、form.ShowIcon=false、不发 WM_SETICON（0x80），
+                 且 build 脚本不再 /win32icon:dsh.ico（exe 不再嵌鲸鱼图标）。
+         true  = 恢复 f57 行为（鲸鱼图标）。
+       注意：tools\dsh.ico 文件与 package.json 的 files 保留不动，免得旧构建脚本/包里缺文件。 */
+    const bool UseDshIcon = false;
     // f40: 窗口标题与 DSH 主进程名统一为 "DeepSeek Harness"，任务管理器/Alt+Tab 不再暴露自制身份；
     // 全仓已 grep 确认无逻辑依赖旧标题"DSH 虚拟桌面"（FindWindowEx 均按类名，guestkey 只写日志不比对）。
     const string Title = "DeepSeek Harness";
@@ -562,6 +573,13 @@ static class P
 
         form = new HostForm();
         form.Text = Title;
+        // f58：UseDshIcon=false ⇒ 整段跳过（不读 dsh.ico、不设 form.Icon、不开 ShowIcon）。
+        if (!UseDshIcon)
+        {
+            form.ShowIcon = false;
+            W_("window icon: disabled (f58 UseDshIcon=false, no dsh.ico / no WM_SETICON; taskbar AUMID kept)");
+        }
+        else   // f58：UseDshIcon=true 时才走 f56/f57 的「加载 dsh.ico」老逻辑（保留以便一行回滚）
         try
         {
             var icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh.ico");
@@ -4581,6 +4599,12 @@ static class P
 
     static void ApplyWindowIcon()
     {
+        // f58：UseDshIcon=false ⇒ 空操作。这里是所有显示路径（Run / EnterBig / 动画回调 /
+        // 隐藏-显示）统一收口的地方，所以只在这一处拦一道，就保证**任何路径**都不会
+        // 把鲸鱼图标（dsh.ico）贴回宿主窗口：不设 form.Icon、不开 ShowIcon、不发
+        // WM_SETICON（0x80 / ICON_SMALL|ICON_BIG）。方法保留成空操作（而不是删掉 6 处
+        // 调用点）是为了最小改动 + 一行回滚；要恢复图标只改 UseDshIcon 一处。
+        if (!UseDshIcon) return;
         try
         {
             if (form == null || !form.IsHandleCreated) return;
@@ -4851,7 +4875,7 @@ static class P
         DisableDwmTransitions();
         if (titleHook != null) titleHook.AssignHandle(form.Handle);
         ClearTopmost();
-        form.ShowIcon = true;
+        form.ShowIcon = UseDshIcon;   // f58：false ⇒ 标题栏/任务栏/任务管理器都不再带鲸鱼图标
         ApplyWindowIcon();
 
         // FormBorderStyle 切 Sizable 会重建 HWND，WinForms 会把窗口重新 Show 出来。
