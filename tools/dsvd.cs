@@ -29,6 +29,53 @@ public interface IMsRdpExtendedSettings
     object get_Property([MarshalAs(UnmanagedType.BStr)] string name);
 }
 
+/// <summary>
+/// f65：本进程刻意不声明 DPI 感知（f53 设计约定，全仓无 SetProcessDPIAware）。
+/// 在 125%/150% 缩放的显示器上，WinForms 坐标（Bounds / RectangleToScreen /
+/// Screen.WorkingArea）是逻辑像素（虚拟化），而 DWM 的 DWMWA_EXTENDED_FRAME_BOUNDS
+/// 和 GDI CopyFromScreen 返回/使用的是物理像素。两者混用会让快照动画在非 100%
+/// 缩放屏上飞错位置并被二次放大、底图错位放大成巨型文字。
+/// 统一在这里换算：物理 = 逻辑 × Scale。100% 缩放（或旧系统取不到 DPI）时 Scale=1。
+/// </summary>
+static class DpiFix
+{
+    [DllImport("user32.dll")] static extern uint GetDpiForSystem();
+    static bool probed;
+    static double scale = 1.0;
+    public static double Scale
+    {
+        get
+        {
+            if (!probed)
+            {
+                probed = true;
+                try
+                {
+                    uint d = GetDpiForSystem();
+                    if (d >= 48 && d <= 960) scale = d / 96.0;
+                }
+                catch { scale = 1.0; }
+            }
+            return scale;
+        }
+    }
+    public static bool IsScaled { get { return Scale > 1.001; } }
+    public static Rectangle ToLogical(Rectangle r)
+    {
+        double s = Scale;
+        if (s == 1.0) return r;
+        return new Rectangle((int)Math.Round(r.X / s), (int)Math.Round(r.Y / s),
+            (int)Math.Round(r.Width / s), (int)Math.Round(r.Height / s));
+    }
+    public static Rectangle ToPhysical(Rectangle r)
+    {
+        double s = Scale;
+        if (s == 1.0) return r;
+        return new Rectangle((int)Math.Round(r.X * s), (int)Math.Round(r.Y * s),
+            (int)Math.Round(r.Width * s), (int)Math.Round(r.Height * s));
+    }
+}
+
 class AxRdp : AxHost
 {
     // f52/B 诊断：记录鼠标左键事件 + 容器是否收到鼠标心跳，判读「双击打不开应用」卡在哪一层。
@@ -123,7 +170,10 @@ static class P
     // f63/图标重建兜底：FIXEDGE 扫描结束后若用户桌面完全没有 Edge .lnk，从
     // Start Menu\Programs 的母本自动重建一份到用户桌面（母本没参数则对副本补
     // EdgeVD 参数），tag 升到 f63-edge；管道命令清单与 FIXEDGE 入队时机均不改。
-    const string GuestKeyBuildTag = "f63-edge";
+    // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
+    // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
+    // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
+    const string GuestKeyBuildTag = "f64-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -3537,7 +3587,14 @@ static class P
             RECT fr;
             if (DwmGetRectAttr(f.Handle, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out fr, Marshal.SizeOf(typeof(RECT))) == 0
                 && fr.R - fr.L >= 40 && fr.B - fr.T >= 40)
-                return Rectangle.FromLTRB(fr.L, fr.T, fr.R, fr.B);
+            {
+                // f65：DWM 返回物理像素，而调用方（form.Bounds / animCanvas / 快照层 Bounds）
+                // 全是 DPI 虚拟化后的逻辑像素。150% 缩放下不换算，to 会变成 1.5 倍大的错位矩形，
+                // 快照一路飞向右下角并被放大 1.5 倍，松手瞬间再跳回真实窗口。
+                Rectangle raw = Rectangle.FromLTRB(fr.L, fr.T, fr.R, fr.B);
+                if (!DpiFix.IsScaled) return raw;
+                return DpiFix.ToLogical(raw);
+            }
         }
         catch { }
         return f.Bounds;
@@ -3573,12 +3630,19 @@ static class P
             int ncTop = 0;
             RECT fr;
             int frameHr = DwmGetRectAttr(form.Handle, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out fr, Marshal.SizeOf(typeof(RECT)));
-            if (frameHr != 0 || fr.R - fr.L < 40 || fr.B - fr.T < 40)
+            if (frameHr == 0 && fr.R - fr.L >= 40 && fr.B - fr.T >= 40)
             {
-                if (!GetWindowRect(form.Handle, out fr) || fr.R == 0 || fr.B == 0)
-                    fr = new RECT { L = wb.X, T = wb.Y, R = wb.Right, B = wb.Bottom };
+                // f65：DWM 的可见外框是物理像素，后续 ClientToScreen/SetRevealStrip 全是
+                // 逻辑像素，先换算回逻辑坐标系再量标题栏高度（150% 缩放屏上不换算会把
+                // 卷帘起点/宽度全算错）。
+                Rectangle dwm = new Rectangle(fr.L, fr.T, fr.R - fr.L, fr.B - fr.T);
+                wb = DpiFix.IsScaled ? DpiFix.ToLogical(dwm) : dwm;
             }
-            wb = new Rectangle(fr.L, fr.T, Math.Max(2, fr.R - fr.L), Math.Max(2, fr.B - fr.T));
+            else if (GetWindowRect(form.Handle, out fr) && fr.R != 0 && fr.B != 0)
+            {
+                // GetWindowRect 在 DPI 虚拟化下已是逻辑像素，直接使用。
+                wb = new Rectangle(fr.L, fr.T, Math.Max(2, fr.R - fr.L), Math.Max(2, fr.B - fr.T));
+            }
             var p0 = new POINT { X = 0, Y = 0 };
             if (ClientToScreen(form.Handle, ref p0)) ncTop = p0.Y - wb.Y;
             if (ncTop < 3)
@@ -5934,13 +5998,41 @@ class SnapshotOverlay : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
     }
 
+    /// <summary>
+    /// f65：本进程是 DPI-unaware（见 DpiFix）。WinForms/Graphics 的坐标是逻辑像素，
+    /// 而 CopyFromScreen 底层 BitBlt 直接按物理像素抓屏：在 150% 缩放的显示器上按
+    /// 逻辑坐标抓屏会抓到偏移 1.5 倍的错误区域，且抓回来的物理分辨率位图画进同样
+    /// 被 DWM 放大 1.5 倍的覆盖层窗口时又被拉伸一次 → 动画期间底图变成 1.5 倍大的
+    /// 巨型文字残影。正确做法：按物理矩形抓一张物理分辨率截图，再高质量缩回逻辑
+    /// 尺寸的位图。100% 缩放时与原逻辑完全一致。
+    /// </summary>
+    static void CopyScreenTo(Graphics g, Rectangle logicalSrc, Rectangle destLogical)
+    {
+        if (!DpiFix.IsScaled)
+        {
+            g.CopyFromScreen(logicalSrc.Location, destLogical.Location, logicalSrc.Size, CopyPixelOperation.SourceCopy);
+            return;
+        }
+        Rectangle phys = DpiFix.ToPhysical(logicalSrc);
+        try { phys.Intersect(DpiFix.ToPhysical(SystemInformation.VirtualScreen)); } catch { }
+        if (phys.Width < 1 || phys.Height < 1) return;
+        using (var shot = new Bitmap(phys.Width, phys.Height, PixelFormat.Format32bppRgb))
+        {
+            using (var sg = Graphics.FromImage(shot))
+                sg.CopyFromScreen(phys.Location, Point.Empty, phys.Size, CopyPixelOperation.SourceCopy);
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.DrawImage(shot, destLogical, 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel);
+        }
+    }
+
     public static SnapshotOverlay FromScreen(Rectangle src)
     {
         Bitmap bmp = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppRgb);
         try
         {
             using (var g = Graphics.FromImage(bmp))
-                g.CopyFromScreen(src.Location, Point.Empty, src.Size, CopyPixelOperation.SourceCopy);
+                CopyScreenTo(g, src, new Rectangle(0, 0, src.Width, src.Height));
             return new SnapshotOverlay(bmp);
         }
         catch
@@ -6031,7 +6123,7 @@ class SnapshotOverlay : Form
                 if (backdrop != null) backdrop.Dispose();
                 backdrop = new Bitmap(canvas.Width, canvas.Height, PixelFormat.Format32bppRgb);
                 using (var g = Graphics.FromImage(backdrop))
-                    g.CopyFromScreen(canvas.Location, Point.Empty, canvas.Size, CopyPixelOperation.SourceCopy);
+                    CopyScreenTo(g, canvas, new Rectangle(0, 0, canvas.Width, canvas.Height));
             }
             catch
             {

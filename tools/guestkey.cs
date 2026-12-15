@@ -32,7 +32,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f63-edge";
+    const string BuildTag = "f64-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -912,6 +912,120 @@ static class GuestKey
         }
     }
 
+    // ==================================================================
+    // f64/开始菜单固定图标兜底：子会话内非管理员也能跑的「默认 profile Edge」
+    // 启动拦截（轮询版）。
+    //
+    // 背景（2026-12-16 另一台 2.5K/150% 机器录屏 00:46:38 逐帧取证）：用户从
+    // Win11 开始菜单「已固定」里点 Microsoft Edge 图标，开始菜单收起后没有任何
+    // 窗口、也没有报错 —— 静默退出。原因与 f57 §29.4 相同：主会话 Edge 占着默认
+    // profile 的 User Data\lockfile，子会话同一用户再起默认 profile → ProcessSingleton
+    // 找不到消息窗口直接退。Start 固定项走 AppUserModelID / AppsFolder 启动，不读
+    // Start Menu\Programs\*.lnk 的 Arguments，FIXEDGE 对 .lnk 的参数修补覆盖不到；
+    // 而 f61 的 WMI 事件守卫需要管理员（f62 已证实普通权限子会话必失败）。
+    //
+    // 方案：后台线程每 600ms 用 Process.GetProcessesByName("msedge") 发现本子会话
+    // 新出现的 msedge 进程 → 按 PID 查 WMI Win32_Process.CommandLine（同用户同会话
+    // 普通权限即可读）→ 命中「浏览器主进程 + 没有 --user-data-dir」就结束它并复用
+    // f59 DoOpenEdge() 以 EdgeVD 独立 profile 重新拉起（3 秒冷却防自激）。
+    // 严格白名单：
+    //   - 非本会话进程（主桌面的 Edge）绝不碰；
+    //   - 命令行含 --user-data-dir（f59 EDGE / 已修补 .lnk / 已重定向的进程）放行；
+    //   - 含 --type= 的 Chromium 子进程放行；
+    //   - 含 --no-startup-window / --headless 的后台预热/无头实例放行；
+    //   - 拿不到命令行一律放行（绝不盲杀）。
+    // 任何异常只记日志，绝不影响管道命令与既有自动化。
+    // ==================================================================
+
+    static void StartEdgeLaunchGuardPoll()
+    {
+        try
+        {
+            var t = new Thread(EdgeLaunchGuardLoop);
+            t.IsBackground = true;
+            t.Name = "edge-launch-guard";
+            t.Start();
+            Log("automation EDGEGUARD-POLL started sid=" + Process.GetCurrentProcess().SessionId);
+        }
+        catch (Exception e)
+        {
+            Log("automation EDGEGUARD-POLL start failed " + e.GetType().Name + " " + e.Message);
+        }
+    }
+
+    /// <summary>f64：轮询守卫的命中判定 —— 只拦「默认 profile 的 Edge 浏览器主进程」。</summary>
+    static bool EdgeGuardPollShouldIntercept(string cmdline)
+    {
+        if (string.IsNullOrEmpty(cmdline)) return false;
+        string s = cmdline.ToLowerInvariant();
+        if (s.IndexOf("--user-data-dir", StringComparison.Ordinal) >= 0) return false;
+        if (s.IndexOf("--type=", StringComparison.Ordinal) >= 0) return false;
+        if (s.IndexOf("--no-startup-window", StringComparison.Ordinal) >= 0) return false;
+        if (s.IndexOf("--headless", StringComparison.Ordinal) >= 0) return false;
+        return true;
+    }
+
+    /// <summary>f64：按 PID 取命令行（WMI 普通权限可读；失败返回空串 = 放行）。</summary>
+    static string EdgeGuardGetCommandLine(int pid)
+    {
+        try
+        {
+            string q = "SELECT CommandLine FROM Win32_Process WHERE ProcessID = " + pid;
+            using (var search = new System.Management.ManagementObjectSearcher(q))
+            using (var coll = search.Get())
+            {
+                foreach (System.Management.ManagementObject mo in coll)
+                {
+                    try
+                    {
+                        object cv = mo["CommandLine"];
+                        return cv == null ? "" : cv.ToString();
+                    }
+                    finally { try { mo.Dispose(); } catch { } }
+                }
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    static void EdgeLaunchGuardLoop()
+    {
+        var seen = new System.Collections.Generic.HashSet<int>();
+        int mySid = Process.GetCurrentProcess().SessionId;
+        while (true)
+        {
+            try
+            {
+                Thread.Sleep(600);
+                Process[] ps = Process.GetProcessesByName("msedge");
+                foreach (Process p in ps)
+                {
+                    int pid = -1, sid = -1;
+                    try { pid = p.Id; sid = p.SessionId; } catch { }
+                    try { p.Dispose(); } catch { }
+                    if (pid <= 0) continue;
+                    if (!seen.Add(pid)) continue;
+                    if (sid != mySid) continue; // 主会话 Edge 绝不碰
+
+                    string cmdline = EdgeGuardGetCommandLine(pid);
+                    if (!EdgeGuardPollShouldIntercept(cmdline)) continue;
+
+                    Log("automation EDGEGUARD-POLL hit pid=" + pid + " sid=" + sid + " cmdline='" + cmdline + "'");
+                    try
+                    {
+                        Process rogue = Process.GetProcessById(pid);
+                        if (!rogue.HasExited) rogue.Kill();
+                        Log("automation EDGEGUARD-POLL killed pid=" + pid);
+                    }
+                    catch (Exception ke) { Log("automation EDGEGUARD-POLL kill skipped pid=" + pid + " " + ke.GetType().Name); }
+                    EdgeGuardRelaunch((uint)pid);
+                }
+            }
+            catch (Exception ex) { Log("automation EDGEGUARD-POLL loop " + ex.GetType().Name + " " + ex.Message); }
+        }
+    }
+
     /// <summary>
     /// 自动化命令分发入口。f41 起新增自动化命令、f43 KILLAPPS、f59 EDGE、
     /// f60 FIXEDGE 均走这里；PING 保持"无副作用"语义（仅记存活），
@@ -1037,6 +1151,7 @@ static class GuestKey
             // 「用户桌面无 Edge .lnk 时从 Start Menu 母本重建」分支（需重登一次生效）。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
+            StartEdgeLaunchGuardPoll(); // f64：非管理员可用的默认 profile Edge 轮询拦截（开始菜单固定项/任意启动路径）
             while (true)
             {
                 try

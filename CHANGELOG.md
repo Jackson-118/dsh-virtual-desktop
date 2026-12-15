@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f65（2026-12-16 另一台 150% DPI 机器录屏逐帧取证后修复；暂停发布中）
+
+- **高 DPI（125%/150%）下小屏↔窗口模式切换「整片被放大 / 残影 / 飞偏」**（`tools/dsvd.cs`）：进程仍保持 DPI-unaware（不改 f53 设计），新增 `DpiFix`（`GetDpiForSystem()/96`）在物理/逻辑坐标边界统一换算：
+  - `VisibleFrame()` 的 `DWMWA_EXTENDED_FRAME_BOUNDS` 是**物理像素**，`form.Bounds` 是逻辑像素 → 150% 屏上 `EnterBig` 的终点 `to` 变成 1.5 倍大的错位矩形，快照一路飞向右下角并被放大 1.5 倍（实测动画终点 260px vs 真实大窗 175px），落位瞬间再跳回真实窗口；现换算回逻辑坐标。`BeginTitleBarReveal` 同源修复。
+  - `SnapshotOverlay` 不透明底图：`Graphics.CopyFromScreen` 按**物理像素**抓屏，而覆盖层窗口被 DWM 按 1.5 倍放大 → 抓到错位区域又被再放大 1.5 倍（模板匹配实测残影=正常文字的 1.50×），放大/缩小两段动画都会出现巨型文字残影；新增 `CopyScreenTo()`：按物理矩形抓物理分辨率截图，再高质量缩回逻辑尺寸位图（100% 缩放时行为不变）。
+- **虚拟桌面里从 Win11 开始菜单固定图标点 Edge 打不开（静默退出）**（`tools/guestkey.cs` + `dsvd.cs` tag）：Start 固定项走 AppUserModelID / AppsFolder 启动，不读 `Start Menu\Programs\*.lnk` 的参数，FIXEDGE 覆盖不到；f61 的 WMI 事件守卫需要管理员（普通权限子会话必失败）。新增非管理员可用的轮询守卫 `EDGEGUARD-POLL`（后台线程 600ms）：发现本子会话新出现的 `msedge.exe` → 按 PID 读 `Win32_Process.CommandLine` → 若是不带 `--user-data-dir` 的浏览器主进程（无 `--type=` / `--no-startup-window` / `--headless`）则结束它并复用 `DoOpenEdge()` 以 `EdgeVD` 独立 profile 重启（3 秒冷却）；非本会话、拿不到命令行的进程一律放行。`GuestKeyBuildTag` / `BuildTag` 升到 `f64-edge`（子会话需重登一次生效）。
+
 ## 未发布 · f64（2026-12-16 四个真实 bug 修复；暂停发布中）
 
 - **绿点跑进设置卡片**（`client.js`）：`settingsPanelOpen()` 时 `tickDot()` 直接隐藏圆点（开关虚拟桌面由设置里的「虚拟桌面」页签负责）；`dotAnchor()` 同时排除 `.AnXs9G_panel` / `aria-modal` 容器内按钮，不再把「打开配置文件」/ 关闭 X 当锚点。
