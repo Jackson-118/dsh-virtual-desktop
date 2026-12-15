@@ -1,6 +1,20 @@
 # Changelog
 
-## 0.5.22 · f54（2026-12-15 当前部署）
+## 0.5.22 · f63（2026-12-15 当前部署；f55 → f63）
+
+- **部署状态（2026-12-15 23:00）**：`tools/dsvd.exe` 130,560 B、`tools/guestkey.exe` 31,232 B（tag `f63-edge`）已覆盖开发目录与安装目录；DSH 无 `--remote-debugging-port` 重启；子会话 #13 已运行 f63-edge `guestkey`；GitHub `main` = `33db551`。
+- **f63（FIXEDGE 重建）**：用户桌面完全没有 Edge `.lnk` 时，从开始菜单母本复制 `Microsoft Edge.lnk` 回桌面；只要存在任何文件名含 `edge` 的 `.lnk` 就跳过，复制用 `overwrite:false`；母本无参数时对副本补 `--user-data-dir=...\EdgeVD --no-first-run`。
+- **f63（运行时取证）**：`__dvdSurvey()` 把顶栏/DOM 结构 POST 到 `/survey`，落盘 `%TEMP%\vd\dom-survey.json`；「后台任务 N」胶囊首次出现、右侧栏首次展开各自动采集一次，其余只在 console/CDP 手动触发。
+- **f62**：Public Desktop 的 Edge `.lnk` patch 被拒时，仅当用户桌面存在同名且已带 `--user-data-dir=` 的副本，才删除这条坏链；其余情况只记日志。
+- **f61**：WMI `Win32_ProcessStartTrace` 拦截子会话内默认 profile 的 Edge 启动（事件订阅需要管理员；普通权限下自动降级，不影响 f62 的删除兜底）。
+- **f60**：FIXEDGE 把子会话 Edge 快捷方式改成独立 `EdgeVD` profile，点图标不再撞主会话 Edge 的 `User Data\lockfile`。
+- **f59**：新增 `vd_open_edge`；圆点硬下限；大窗设置模式守卫；光标素材五色 + 尺寸下限。
+- **f58**：去掉宿主窗口/exe 的鲸鱼图标，保留任务栏 AUMID 合并。
+- **f57**：圆点贴「后台任务」胶囊本体重定位；虚拟光标随真实缩放；大窗与设置彻底解耦；Edge 真因=跨会话 profile 锁。
+- **f56**：Edge KILLAPPS 确认；大窗停到 DSH 之后；虚拟光标换实心 `.cur` 光标。
+- **f55**：DSH 重启后清理上一轮子会话应用；性能优化与旧构建产物清理。
+
+## 0.5.22 · f54（2026-12-15 前序汇总）
 
 汇总 f23～f54（宿主 `0.5.22f54`，`tools/dsvd.exe` 189,440 B；逐轮细节见交接文档 §15～§26）：
 
