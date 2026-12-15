@@ -42,24 +42,56 @@ static class DpiFix
     [DllImport("user32.dll")] static extern uint GetDpiForSystem();
     static bool probed;
     static double scale = 1.0;
+    static string source = "default-96";
     public static double Scale
     {
         get
         {
-            if (!probed)
-            {
-                probed = true;
-                try
-                {
-                    uint d = GetDpiForSystem();
-                    if (d >= 48 && d <= 960) scale = d / 96.0;
-                }
-                catch { scale = 1.0; }
-            }
+            Ensure();
             return scale;
         }
     }
+    public static string Source { get { Ensure(); return source; } }
+    static void Ensure()
+    {
+        if (probed) return;
+        probed = true;
+        // 主路径：Win10 1607+ 的 GetDpiForSystem()。返回系统 DPI（96/120/144/168/192/240…），
+        // 覆盖 100%/125%/150%/175%/200%/250% 任意缩放，不是只对 150% 写死。
+        // DPI-unaware 进程被 Windows 统一按系统 DPI 虚拟化，所以它和 WinForms 逻辑坐标
+        // 的换算系数在所有显示器上一致。
+        try
+        {
+            uint d = GetDpiForSystem();
+            if (d >= 48 && d <= 960 && d != 96)
+            {
+                scale = d / 96.0;
+                source = "GetDpiForSystem:" + d;
+                return;
+            }
+            if (d == 96) { scale = 1.0; source = "GetDpiForSystem:96"; return; }
+        }
+        catch { }
+        // 兜底：旧系统没有 GetDpiForSystem → 读 HKCU\Control Panel\Desktop\LogPixels
+        // （125%=120, 150%=144, 175%=168, 200%=192），再不行按 1.0 处理（100% 布局）。
+        try
+        {
+            object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "LogPixels", null);
+            if (v != null)
+            {
+                int lp = Convert.ToInt32(v);
+                if (lp >= 48 && lp <= 960 && lp != 96) { scale = lp / 96.0; source = "registry:" + lp; return; }
+            }
+        }
+        catch { }
+        scale = 1.0; source = "fallback-96";
+    }
     public static bool IsScaled { get { return Scale > 1.001; } }
+    /// <summary>f65：由 VisibleFrame 自校准反推出更可信的缩放比时，覆盖全局值供底图抓屏使用。</summary>
+    public static void Override(double s, string why)
+    {
+        if (s >= 1.0 && s <= 4.0) { probed = true; scale = s; source = why; }
+    }
     public static Rectangle ToLogical(Rectangle r)
     {
         double s = Scale;
@@ -502,6 +534,9 @@ static class P
         // 不能再在启动时删 settings-panel.json：设置可能正开着，
         // 删掉后宿主就永远读不到卡片矩形，小屏会整块压到设置上。
         W_("settings: " + W + "x" + H + " quality=" + Quality + " priority=" + Priority + " smart=" + SmartSize);
+        // f65：把 DPI 换算系数写进日志，以后任何一台上报日志就能判断动画几何是否走了缩放分支，
+        // 不需要再靠录屏逐帧看。
+        W_("f65 dpi scale=" + DpiFix.Scale.ToString("0.###") + " src=" + DpiFix.Source + " logicalScreen=" + SystemInformation.VirtualScreen);
 
         if (!LoadCred())
         {
@@ -3580,20 +3615,65 @@ static class P
     /// step the user saw where the white title bar met the rounded desktop.
     /// Falls back to form.Bounds when DWM cannot supply the frame.
     /// </summary>
+    // f65：换算后的可见外框是否合理 —— 应比 form.Bounds 略小（不可见拖拽边框），且同心。
+    // 任何一项超界说明 DPI 换算假设在这台机器上不成立，调用方会走自校准或退回 form.Bounds。
+    static bool IsSaneFrame(Rectangle vis, Rectangle bounds)
+    {
+        if (vis.Width < 40 || vis.Height < 40) return false;
+        double rw = vis.Width / (double)bounds.Width;
+        double rh = vis.Height / (double)bounds.Height;
+        int dx = Math.Abs((vis.X + vis.Width / 2) - (bounds.X + bounds.Width / 2));
+        int dy = Math.Abs((vis.Y + vis.Height / 2) - (bounds.Y + bounds.Height / 2));
+        return rw >= 0.80 && rw <= 1.06 && rh >= 0.78 && rh <= 1.08
+            && dx <= Math.Max(10, bounds.Width / 10) && dy <= Math.Max(10, bounds.Height / 10);
+    }
+
     static Rectangle VisibleFrame(Form f)
     {
         try
         {
+            Rectangle bounds = f.Bounds;
             RECT fr;
             if (DwmGetRectAttr(f.Handle, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out fr, Marshal.SizeOf(typeof(RECT))) == 0
                 && fr.R - fr.L >= 40 && fr.B - fr.T >= 40)
             {
                 // f65：DWM 返回物理像素，而调用方（form.Bounds / animCanvas / 快照层 Bounds）
-                // 全是 DPI 虚拟化后的逻辑像素。150% 缩放下不换算，to 会变成 1.5 倍大的错位矩形，
-                // 快照一路飞向右下角并被放大 1.5 倍，松手瞬间再跳回真实窗口。
+                // 全是 DPI 虚拟化后的逻辑像素。按 DpiFix.Scale 统一换算（适用于 125%/150%/
+                // 175%/200% 等任意系统缩放）。
                 Rectangle raw = Rectangle.FromLTRB(fr.L, fr.T, fr.R, fr.B);
-                if (!DpiFix.IsScaled) return raw;
-                return DpiFix.ToLogical(raw);
+                Rectangle vis = DpiFix.IsScaled ? DpiFix.ToLogical(raw) : raw;
+                // f65 安全兜底（不依赖任何一台机器的实测）：可见外框按设计只比 form.Bounds
+                // 每边小几像素（DWM 不可见拖拽边框）。如果某台机器、某种多屏缩放组合下换算
+                // 结果依然离谱（尺寸差 >15% 或中心偏移 >10%），宁可退回逻辑坐标的 form.Bounds
+                // —— 动画至多差几像素边框，绝不会再放大 1.5 倍飞到屏幕外。
+                if (bounds.Width >= 40 && bounds.Height >= 40)
+                {
+                    bool sane = IsSaneFrame(vis, bounds);
+                    if (!sane)
+                    {
+                        // 自校准兜底：万一某台机器上 DPI 探测失效（Scale=1.0 但 DWM 仍是物理像素），
+                        // 直接用「DWM 原始宽度 ÷ form.Bounds 宽度」反推缩放比再试一次。
+                        double inferred = raw.Width / (double)bounds.Width;
+                        if (inferred >= 1.10 && inferred <= 3.05)
+                        {
+                            Rectangle vis2 = new Rectangle(
+                                (int)Math.Round(raw.X / inferred), (int)Math.Round(raw.Y / inferred),
+                                (int)Math.Round(raw.Width / inferred), (int)Math.Round(raw.Height / inferred));
+                            if (IsSaneFrame(vis2, bounds))
+                            {
+                                W_("f65 VisibleFrame inferred scale=" + inferred.ToString("0.###") + " (dpi probe said " + DpiFix.Scale.ToString("0.###") + "/" + DpiFix.Source + ") raw=" + raw + " -> " + vis2);
+                                DpiFix.Override(inferred, "inferred-by-frame:" + inferred.ToString("0.###"));
+                                return vis2;
+                            }
+                        }
+                    }
+                    if (!sane)
+                    {
+                        W_("f65 VisibleFrame sanity fallback vis=" + vis + " bounds=" + bounds + " raw=" + raw + " scale=" + DpiFix.Scale.ToString("0.###") + " src=" + DpiFix.Source);
+                        return bounds;
+                    }
+                }
+                return vis;
             }
         }
         catch { }
