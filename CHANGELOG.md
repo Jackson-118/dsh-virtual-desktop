@@ -1,5 +1,14 @@
 # Changelog
 
+## 未发布 · f67（2026-12-16 150% 机器新截图取证后修复；暂停发布中）
+
+- **虚拟桌面正中间弹「`pdfaccountsvr.exe - Application Error`：应用程序无法正常启动(0xc0000142)。请单击“确定”关闭应用程序。」**（`tools/guestkey.cs` + tag `f67-dialog`）：截图（2559×1599，150% 机宽窗深色 DSH 中虚拟桌面居中）可见是某开机启动 exe 在子会话里 DLL 初始化失败（0xc0000142）后 Windows shell 弹出的标准错误对话框，与 f66 的 CrossDeviceResume 同属「子会话登录启动项失败弹框」，但 f66 的规则只认 `Client.CBS`/`CrossDeviceResume` 标题 + 「无法访问指定设备」正文，抓不到这一类。
+  - guestkey 的 `IsKnownStartupErrorDialog`（布尔）重构为 `DetectStartupErrorDialog`（返回命中原因，便于日志自证）：
+    - 规则 A（f66 保留）：`#32770` 可见顶层窗口 + 标题含 `MicrosoftWindows.Client.CBS` / `CrossDeviceResume` / `\Windows\SystemApps\` + 子控件文本含「无法访问指定设备」/「无法访问指定的设备」/英文同义句 → `systemapps-access-denied`。
+    - 规则 B（f67 新增，通用）：`#32770` 可见顶层窗口，正文含「应用程序无法正常启动」/「The application was unable to start correctly」/`0xc0000142`（DLL 初始化失败）/`0xc000007b`（架构不匹配）/`0xc0000135`（缺 .NET 或 DLL）/`0xc0000022`（访问被拒），且标题含 `Application Error` /「应用程序错误」/「应用程序无法正常启动」或带 `.exe` → `app-error:<标题>`。
+  - `DIALOGGUARD` 每 500ms 的 `EnumWindows` 命中后仍 `PostMessage(h, 0x0010 WM_CLOSE)`，日志改为 `DIALOGGUARD close (原因) title='…'`；只认系统对话框类 `#32770`，不碰任何用户程序窗口，异常只记日志。
+  - 同规则也覆盖其它在子会话里 init 失败的登录启动项（任何 exe 的 0xc0000142 框都会被自动关掉，弹多少次关多少次），不依赖逐机人工处理。`BuildTag` / `GuestKeyBuildTag` 升至 `f67-dialog`（子会话需重登一次生效）。
+
 ## 未发布 · f66（2026-12-16 第三支 150% 机器录屏逐帧取证后修复；暂停发布中）
 
 - **点大窗 ✕ 缩回小屏「大窗瞬间消失 → 小屏先闪出来 → 大窗快照又弹回来缩一遍」**（`tools/dsvd.cs`）：新录屏逐帧证据（f207 点 ✕ → f208–f211 空白 4 帧 → f212 小屏真窗出现 → f213 大窗尺寸快照弹出 → f213–f222 才做缩小动画；f584→f601、f419→f440 复现三次）。根因：`EnterMini` 的快照动画准备期里 `FinishMini(target, keepHidden:true)` 已把 `Mode="mini"`、`form` 已 `SW_HIDE`，但 `animating` 仍为 false；随后 `snapshot.PrepareForAnimation()` 的整屏抓屏 + `Application.DoEvents()` 把 1ms `follow` 定时器泵起来 → `MiniShowWatchdog()` 看到「Mode=mini + !animating + 不在屏上」→ `ShowMiniWindow()` 提前把真小屏放出来（日志里紧跟每次 collapse 的 `watchdog: mini off-screen while should-show -> ShowMiniWindow` 即此枪）；1 帧后 `AnimateSnapshot` 才弹出大窗快照重做缩小动画。新增 `switching` 切换准备期标志：`EnterMini`/`EnterBig` 自进入起置 true（try/finally 复位），follow 定时器与 `Poll()` 在 switching 期间直接 return，绝不在准备期做自愈显示/停靠/切模式。

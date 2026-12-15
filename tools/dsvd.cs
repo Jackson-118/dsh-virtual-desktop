@@ -1,4 +1,4 @@
-﻿// dsvd.cs — DSH 虚拟桌面宿主（正式版）
+// dsvd.cs — DSH 虚拟桌面宿主（正式版）
 //   · 从凭据管理器取回一次性保存的开机密码，做 NLA 预认证（ClearTextPassword）
 //   · ConnectToChildSession 连本机真子会话（同一块磁盘、同一套软件与原位图标）
 //   · 按设置文件里的分辨率/画质/优先级启动，窗口可缩放
@@ -238,7 +238,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f66-dialog";
+    const string GuestKeyBuildTag = "f67-dialog";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），

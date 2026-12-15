@@ -1,4 +1,4 @@
-﻿// guestkey.cs — 在子会话里接收宿主发来的按键指令，用 SendInput 注入到子会话桌面。
+// guestkey.cs — 在子会话里接收宿主发来的按键指令，用 SendInput 注入到子会话桌面。
 // 只允许在子会话运行；控制台会话启动会立刻退出。
 using System;
 using System.Diagnostics;
@@ -32,7 +32,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f66-dialog";
+    const string BuildTag = "f67-dialog";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -1042,40 +1042,64 @@ static class GuestKey
     //   只认 (对话框 #32770) + (标题含 SystemApps / Client.CBS / CrossDeviceResume) +
     //   (正文含「无法访问指定设备…」或英文同义句) 三条同时满足的窗口，绝不碰用户自己的窗口。
     //   轮询 500ms 常驻（跨设备启动项可能在登录后几秒才弹），任何异常只记日志。
+    // f67（150% 机器新截图）：CrossDeviceResume 之后又冒出同类的「pdfaccountsvr.exe - Application Error：
+    //   应用程序无法正常启动(0xc0000142)。请单击“确定”关闭应用程序。」—— 也是开机启动项在子会话里
+    //   初始化失败（0xc0000142 = DLL 初始化失败，子会话里很常见）弹的 Windows 错误框。把规则从
+    //   「只认 SystemApps」推广为「系统级启动错误框」：
+    //   规则 A（f66 保留）：标题含 Client.CBS / CrossDeviceResume / \Windows\SystemApps\ +
+    //                      正文含「无法访问指定设备」/英文同义句。
+    //   规则 B（f67 新增）：标题含「Application Error」或「应用程序错误」或「应用程序无法正常启动」，
+    //                      且正文含「应用程序无法正常启动」/「The application was unable to start correctly」/
+    //                      「0xc0000142 / 0xc000007b / 0xc0000135 / 0xc0000022」。
+    //   仍然只认系统对话框类 #32770 的可见顶层窗口，绝不碰用户自己的程序窗口。
     // ==================================================================
-    static bool IsKnownStartupErrorDialog(IntPtr h)
+    static string DetectStartupErrorDialog(IntPtr h)
     {
         try
         {
-            if (!IsWindowVisible(h)) return false;
+            if (!IsWindowVisible(h)) return null;
             var cls = new System.Text.StringBuilder(64);
-            if (GetClassName(h, cls, cls.Capacity) == 0) return false;
-            if (cls.ToString() != "#32770") return false;    // 只认系统对话框类
+            if (GetClassName(h, cls, cls.Capacity) == 0) return null;
+            if (cls.ToString() != "#32770") return null;    // 只认系统对话框类
             var tb = new System.Text.StringBuilder(512);
-            if (GetWindowText(h, tb, tb.Capacity) == 0) return false;
+            if (GetWindowText(h, tb, tb.Capacity) == 0) return null;
             string title = tb.ToString();
-            bool titleHit = title.IndexOf("MicrosoftWindows.Client.CBS", StringComparison.OrdinalIgnoreCase) >= 0
-                         || title.IndexOf("CrossDeviceResume", StringComparison.OrdinalIgnoreCase) >= 0
-                         || title.IndexOf("\\Windows\\SystemApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (!titleHit) return false;
-            bool bodyHit = false;
+            // 收集对话框里全部子控件文本（正文 Static）
+            var all = new System.Text.StringBuilder();
             EnumChildWindows(h, (c, lp) =>
             {
                 var sb = new System.Text.StringBuilder(512);
-                if (GetWindowText(c, sb, sb.Capacity) > 0)
-                {
-                    string s = sb.ToString();
-                    if (s.IndexOf("无法访问指定设备") >= 0 || s.IndexOf("无法访问指定的设备") >= 0
-                        || s.IndexOf("cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
-                        || s.IndexOf("you may not have appropriate permissions", StringComparison.OrdinalIgnoreCase) >= 0
-                        || s.IndexOf("Impossible d'accéder", StringComparison.OrdinalIgnoreCase) >= 0)
-                        bodyHit = true;
-                }
-                return !bodyHit;
+                if (GetWindowText(c, sb, sb.Capacity) > 0) { all.Append(' ').Append(sb.ToString()); }
+                return true;
             }, IntPtr.Zero);
-            return bodyHit;
+            string body = all.ToString();
+
+            // 规则 A：SystemApps 登录启动项「无法访问指定设备、路径或文件」
+            bool sysTitle = title.IndexOf("MicrosoftWindows.Client.CBS", StringComparison.OrdinalIgnoreCase) >= 0
+                         || title.IndexOf("CrossDeviceResume", StringComparison.OrdinalIgnoreCase) >= 0
+                         || title.IndexOf("\\Windows\\SystemApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (sysTitle &&
+                (body.IndexOf("无法访问指定设备") >= 0 || body.IndexOf("无法访问指定的设备") >= 0
+                 || body.IndexOf("cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
+                 || body.IndexOf("you may not have appropriate permissions", StringComparison.OrdinalIgnoreCase) >= 0
+                 || body.IndexOf("Impossible d'accéder", StringComparison.OrdinalIgnoreCase) >= 0))
+                return "systemapps-access-denied";
+
+            // 规则 B：开机启动 exe 在子会话里初始化失败的应用错误框（0xc0000142 等）
+            bool appErrTitle = title.IndexOf("Application Error", StringComparison.OrdinalIgnoreCase) >= 0
+                            || title.IndexOf("应用程序错误") >= 0
+                            || title.IndexOf("应用程序无法正常启动") >= 0;
+            bool appErrBody = body.IndexOf("应用程序无法正常启动") >= 0
+                           || body.IndexOf("The application was unable to start correctly", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("0xc0000142", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("0xc000007b", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("0xc0000135", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("0xc0000022", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (appErrBody && (appErrTitle || title.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) >= 0))
+                return "app-error:" + title;
+            return null;
         }
-        catch { return false; }
+        catch { return null; }
     }
 
     static void DesktopDialogGuardLoop()
@@ -1089,11 +1113,12 @@ static class GuestKey
                 {
                     try
                     {
-                        if (IsKnownStartupErrorDialog(h))
+                        string why = DetectStartupErrorDialog(h);
+                        if (why != null)
                         {
                             var tb = new System.Text.StringBuilder(512);
                             GetWindowText(h, tb, tb.Capacity);
-                            Log("DIALOGGUARD close title='" + tb.ToString() + "'");
+                            Log("DIALOGGUARD close (" + why + ") title='" + tb.ToString() + "'");
                             PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);   // WM_CLOSE
                         }
                     }
