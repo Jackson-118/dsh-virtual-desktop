@@ -22,9 +22,17 @@ static class GuestKey
     // Win32_ProcessStartTrace 需管理员），守卫代码保留、失败文案注明 requires admin；
     // FIXEDGE 对 patch 被拒的 .lnk 加删除兜底（仅当用户桌面存在同名已含
     // --user-data-dir= 的副本才删）→ 版本戳升级到 f62-edge。
+    // f63/图标重建兜底：f62 真机事件链——Public Desktop 那份坏 .lnk 已被 f62 删除，
+    // 用户又在虚拟桌面手动删除用户桌面的 Edge .lnk 并清空回收站 → 主/虚拟桌面两边
+    // 都没有 Edge 图标（lead 临时用「开始菜单母本复制回用户桌面」恢复，证明复制母本
+    // 可行）。FIXEDGE 扫描结束后新增重建分支：用户桌面完全没有 Edge .lnk 时，从
+    // Start Menu\Programs 的母本复制一份回用户桌面；母本没带 --user-data-dir= 就对
+    // 副本执行既有 patch 逻辑 → 版本戳升级到 f63-edge。
+    // 副作用（如实记录，f60 已拍板接受）：主/子会话是同一 Windows 用户、桌面目录
+    // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f62-edge";
+    const string BuildTag = "f63-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -476,6 +484,10 @@ static class GuestKey
     /// 因此真实桌面以后点 Edge 图标也会走这份 EdgeVD 独立 profile；但**正在运行的
     /// 主会话 Edge 进程与其默认 profile 一字节不碰**（本函数只重写 .lnk 文本）。
     /// 原始 Arguments 写进 guestkey.log（oldArgs='...'），可手工改回。
+    ///  5) f63/图标重建兜底：扫描结束后若用户桌面**完全没有** Edge .lnk（任何文件名
+    ///     含 edge 的 .lnk 都算，防覆盖用户自定义快捷方式），从 Start Menu\Programs
+    ///     的母本复制一份回用户桌面（母本没参数则对副本执行与扫描相同的参数修正）。
+    ///     失败只记日志，绝不影响扫描与既有逻辑；副作用见文件头 f63 注释。
     /// </summary>
     static void DoFixEdgeShortcuts()
     {
@@ -518,6 +530,14 @@ static class GuestKey
             AddIfDir(dirs, Path.Combine(common, "Microsoft", "Windows", "Start Menu", "Programs"));
 
         int scanned = 0, patched = 0, skipped = 0, failed = 0;
+        // f63/图标重建：Start Menu\Programs 母本候选（扫描时顺带收集）与固定路径。
+        // masterPatched = 已带 --user-data-dir= 的母本（首选）；masterPlain = 尚无参数
+        // 的母本（复制后走下方同款 patch）。取母本「二选一取稳的」落成三级回退：
+        // 扫描收集的带参母本 > 固定路径 roamingSM\Microsoft Edge.lnk > 扫描收集的无参母本。
+        string roamingSM = roaming.Length > 0 ? Path.Combine(roaming, "Microsoft", "Windows", "Start Menu", "Programs") : "";
+        string commonSM = common.Length > 0 ? Path.Combine(common, "Microsoft", "Windows", "Start Menu", "Programs") : "";
+        string masterPatched = "";
+        string masterPlain = "";
         System.Reflection.BindingFlags mf = System.Reflection.BindingFlags.InvokeMethod;
         System.Reflection.BindingFlags gp = System.Reflection.BindingFlags.GetProperty;
         System.Reflection.BindingFlags sp = System.Reflection.BindingFlags.SetProperty;
@@ -540,10 +560,19 @@ static class GuestKey
                         !target.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase)) { skipped++; continue; }
                     string cur = "";
                     try { object cv = shellType.InvokeMember("Arguments", gp, null, sc, null); cur = cv == null ? "" : cv.ToString(); } catch { }
-                    if (cur.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase) >= 0) { skipped++; continue; }
+                    if (cur.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        // f63：Start Menu 命中且已带独立 profile 参数 → 首选重建母本。
+                        if (IsEdgeMasterDir(dir, roamingSM, commonSM) && masterPatched.Length == 0) masterPatched = lnk;
+                        skipped++; continue;
+                    }
+                    // f63：Start Menu 命中但尚无参数 → 备选母本（复制成功后对副本补参数）。
+                    if (IsEdgeMasterDir(dir, roamingSM, commonSM) && masterPlain.Length == 0) masterPlain = lnk;
                     shellType.InvokeMember("Arguments", sp, null, sc, new object[] { args });
                     shellType.InvokeMember("Save", mf, null, sc, null);
                     patched++;
+                    // f63：patch 成功后它就带参数了 → 同样算首选母本候选。
+                    if (IsEdgeMasterDir(dir, roamingSM, commonSM) && masterPatched.Length == 0) masterPatched = lnk;
                     Log("automation FIXEDGE patched " + lnk + " oldArgs='" + cur + "' newArgs='" + args + "'");
                 }
                 catch (Exception e)
@@ -560,9 +589,104 @@ static class GuestKey
                 finally { try { if (sc != null && Marshal.IsComObject(sc)) Marshal.ReleaseComObject(sc); } catch { } }
             }
         }
+
+        // ==================================================================
+        // f63/图标重建兜底：真实事件链——f62 删掉 Public Desktop 那份坏 .lnk 后，
+        // 用户在虚拟桌面手动删除用户桌面的 Edge .lnk 并清空回收站 → 主/虚拟桌面
+        // 两边都没有 Edge 图标（lead 临时用「开始菜单母本复制回用户桌面」恢复，
+        // 证明复制母本可行且简单）。本分支让 guestkey 以后自动重建，用户不用再找 lead。
+        //
+        // 触发条件（保守守卫）：扫描结束后用户桌面目录里**没有任何文件名含 edge**
+        // 的 .lnk —— 只要存在（包括用户自定义/改过名的 Edge 快捷方式）就绝不重建、
+        // 绝不覆盖。重建文件名固定与母本同名：Microsoft Edge.lnk。
+        // 母本优先级：扫描收集的带 --user-data-dir= 的 Start Menu 命中 >
+        // 固定路径 roamingSM\Microsoft Edge.lnk（f60 已 patch 的那份）>
+        // 扫描收集的无参数 Start Menu 命中（复制后对副本执行与扫描循环同款的
+        // 参数修正——同一 WScript.Shell COM 反射，代码不变、仅换个目标路径）。
+        //
+        // 副作用（如实记录，f60 已拍板接受）：主/子会话是同一 Windows 用户、桌面
+        // 目录共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD
+        // 独立 profile。任何一步失败只记日志，绝不影响扫描结果与既有逻辑。
+        // ==================================================================
+        int recreated = 0;
+        try
+        {
+            string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory) ?? string.Empty;
+            if (desk.Length == 0 || !Directory.Exists(desk))
+            {
+                Log("automation FIXEDGE recreate skipped: no user desktop");
+            }
+            else
+            {
+                // 守卫：用户桌面存在任何文件名含 edge 的 .lnk（大小写不敏感）都不重建。
+                bool hasEdgeLnk = false;
+                string[] deskLnks = Directory.GetFiles(desk, "*.lnk", SearchOption.TopDirectoryOnly);
+                foreach (string dl in deskLnks)
+                {
+                    if (Path.GetFileName(dl).IndexOf("edge", StringComparison.OrdinalIgnoreCase) >= 0) { hasEdgeLnk = true; break; }
+                }
+                if (hasEdgeLnk)
+                {
+                    Log("automation FIXEDGE recreate skipped: user desktop still has an Edge .lnk");
+                }
+                else
+                {
+                    string master = masterPatched;
+                    if (master.Length == 0)
+                    {
+                        string fixedMaster = roamingSM.Length > 0 ? Path.Combine(roamingSM, "Microsoft Edge.lnk") : "";
+                        if (fixedMaster.Length > 0 && File.Exists(fixedMaster)) master = fixedMaster;
+                    }
+                    if (master.Length == 0) master = masterPlain;
+                    if (master.Length == 0)
+                    {
+                        Log("automation FIXEDGE recreate skipped: no Start Menu master .lnk found");
+                    }
+                    else
+                    {
+                        string target = Path.Combine(desk, "Microsoft Edge.lnk");
+                        if (File.Exists(target))
+                        {
+                            Log("automation FIXEDGE recreate skipped: target already exists '" + target + "'");
+                        }
+                        else
+                        {
+                            File.Copy(master, target, false); // overwrite:false —— 绝不覆盖任何现有文件
+                            recreated++;
+                            Log("automation FIXEDGE recreated " + target + " (from " + master + ")");
+                            // 母本没带独立 profile 参数时，对副本执行与扫描循环同款的修正。
+                            object sc3 = null;
+                            try
+                            {
+                                sc3 = shellType.InvokeMember("CreateShortcut", mf, null, shell, new object[] { target });
+                                object tv3 = shellType.InvokeMember("TargetPath", gp, null, sc3, null);
+                                string t3 = tv3 == null ? "" : tv3.ToString();
+                                object av3 = shellType.InvokeMember("Arguments", gp, null, sc3, null);
+                                string a3 = av3 == null ? "" : av3.ToString();
+                                if (!string.IsNullOrEmpty(t3) &&
+                                    t3.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase) &&
+                                    a3.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase) < 0)
+                                {
+                                    shellType.InvokeMember("Arguments", sp, null, sc3, new object[] { args });
+                                    shellType.InvokeMember("Save", mf, null, sc3, null);
+                                    Log("automation FIXEDGE recreate patched " + target + " newArgs='" + args + "'");
+                                }
+                            }
+                            catch (Exception pe)
+                            {
+                                Log("automation FIXEDGE recreate patch failed " + target + " " + pe.GetType().Name + " " + pe.Message);
+                            }
+                            finally { try { if (sc3 != null && Marshal.IsComObject(sc3)) Marshal.ReleaseComObject(sc3); } catch { } }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception re2) { Log("automation FIXEDGE recreate failed " + re2.GetType().Name + " " + re2.Message); }
+
         try { if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell); } catch { }
         Log("automation FIXEDGE done scanned=" + scanned + " patched=" + patched + " skipped=" + skipped
-            + " failed=" + failed + " profile=" + profile);
+            + " failed=" + failed + " recreated=" + recreated + " profile=" + profile);
     }
 
     /// <summary>f60：把一个候选快捷方式目录加入扫描列表（不存在/配置缺失则忽略）。</summary>
@@ -570,6 +694,18 @@ static class GuestKey
     {
         if (string.IsNullOrEmpty(dir)) return;
         try { if (Directory.Exists(dir)) list.Add(dir); } catch { }
+    }
+
+    /// <summary>
+    /// f63：该扫描目录是否为 Start Menu\Programs（重建母本候选的来源目录）。
+    /// 只认扫描列表里登记过的那两个固定路径，绝不把桌面/任务栏命中当母本。
+    /// </summary>
+    static bool IsEdgeMasterDir(string dir, string roamingSM, string commonSM)
+    {
+        if (string.IsNullOrEmpty(dir)) return false;
+        if (roamingSM.Length > 0 && string.Equals(dir, roamingSM, StringComparison.OrdinalIgnoreCase)) return true;
+        if (commonSM.Length > 0 && string.Equals(dir, commonSM, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 
     /// <summary>
@@ -897,6 +1033,8 @@ static class GuestKey
             // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
             // f61/公共桌面兜底：版本戳 f61-edge；管道命令清单不变，额外起 WMI 事件守卫。
             // f62/残留兜底：版本戳 f62-edge；命令清单仍不变，FIXEDGE 加 patch 被拒删除兜底。
+            // f63/图标重建兜底：版本戳 f63-edge；命令清单仍不变，FIXEDGE 扫描后加
+            // 「用户桌面无 Edge .lnk 时从 Start Menu 母本重建」分支（需重登一次生效）。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             while (true)

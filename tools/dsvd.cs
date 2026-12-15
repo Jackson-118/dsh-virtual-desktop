@@ -120,7 +120,10 @@ static class P
     // f62/残留兜底：FIXEDGE 对 patch 被拒的 .lnk 加删除兜底（仅当用户桌面存在同名
     // 已含 --user-data-dir= 的副本才删），tag 升到 f62-edge；EDGEGUARD 与 FIXEDGE
     // 入队逻辑均不改。
-    const string GuestKeyBuildTag = "f62-edge";
+    // f63/图标重建兜底：FIXEDGE 扫描结束后若用户桌面完全没有 Edge .lnk，从
+    // Start Menu\Programs 的母本自动重建一份到用户桌面（母本没参数则对副本补
+    // EdgeVD 参数），tag 升到 f63-edge；管道命令清单与 FIXEDGE 入队时机均不改。
+    const string GuestKeyBuildTag = "f63-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
