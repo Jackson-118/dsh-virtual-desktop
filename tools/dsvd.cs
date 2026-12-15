@@ -204,6 +204,12 @@ static class P
     // 否则一次坏采样就把小屏 Hide 掉，随后 FollowOwnerMove 因 ownerAutoHidden
     // 不再跟、条件又凑不齐 Restore，用户看到的是"小屏消失"。
     static int ownerBadSince;
+    // f64（用户 bug：刚进 DSH 点设置 → 打开虚拟桌面 → 中间窗口模式闪几下 → 擦掉设置后
+    // 绿点永远点不动、小屏永远不出来）：SyncVisibility 的 parked 早退分支和
+    // RestoreFromSettings 的静默 return 都是一次性判据，状态一旦错位就再也没人
+    // 把窗口拉回屏上。这个看门狗每 300ms 检查一次「本该显示却不在屏上」，重放
+    // ShowMiniWindow 自愈。
+    static int lastMiniWatchTick;
     // f30 fix 2: DSH-exit watchdog debounce. Poll() samples the DSH process every
     // 200ms; only a CONTINUOUS absence of >=4s counts as a real exit. A DSH
     // update/restart gap or a slow spawn resets the debounce instead of killing
@@ -803,6 +809,7 @@ static class P
                     lastSuspendCheck = now;
                     SyncSuspend();
                 }
+                MiniShowWatchdog();
             }
         };
         follow.Start();
@@ -1238,6 +1245,11 @@ static class P
 
             if (Mode == "mini")
             {
+                // f64：mini 不走大窗的挂起态。若从 big（设置开着）经缩回/动画切到
+                // mini，suspended 可能残留在 true，而 big 分支此后永远轮不到，它就
+                // 再也不会被清掉——/show、RestoreFromSettings、FollowOwnerMove 全部
+                // 被这一个陈旧布尔挡死（用户看到的「绿点永远点不动、小屏永远不出来」）。
+                if (suspended) { suspended = false; W_("clear stale suspended in mini"); }
                 if (animating) return;
                 if (wantParkMini)
                 {
@@ -1468,6 +1480,49 @@ static class P
         catch (Exception e) { W_("visibility failed " + e.Message); }
     }
 
+    // f64：自愈看门狗（follow 定时器里每帧调用，内部按 300ms 节流）。
+    // 覆盖所有「本该显示却不在屏上」的早退/寄存死路：SyncVisibility 的 parked 分支、
+    // RestoreFromSettings 的 return、动画收尾被设置面板打断……只要宿主进程还活着、
+    // 用户要显示、没有设置/挂起/页面归属/owner 隐藏，就让小屏回到该在的位置。
+    static void MiniShowWatchdog()
+    {
+        try
+        {
+            if (Mode != "mini" || animating || !bootReady) return;
+            int now = Environment.TickCount;
+            if (now - lastMiniWatchTick < 300) return;
+            lastMiniWatchTick = now;
+            if (form == null || !form.IsHandleCreated) return;
+            if (!Visible || PreparedHidden || suspended || ownerAutoHidden || ownerGoneHidden) return;
+            if (settingsHidden || File.Exists(SuspendFlag) || File.Exists(PageFlag)) return;
+            if (File.Exists(HideFlag)) return;
+            // 首显揭示还在计时（窗口停在 0.01 等 RDP 画出首帧）时不算卡死，别打断它。
+            if (revealTimer != null && revealTimer.Enabled) return;
+            // 停在 (-4000,-4000) 的停靠位不算在屏。
+            if (IsMiniOnScreen()) return;
+            W_("watchdog: mini off-screen while should-show (settingsHidden=" + settingsHidden +
+               " ownerAuto=" + ownerAutoHidden + " bounds=" + form.Bounds + ") -> ShowMiniWindow");
+            ShowMiniWindow();
+            RaiseMini();
+        }
+        catch (Exception e) { W_("mini watchdog failed " + e.Message); }
+    }
+
+    static bool IsMiniOnScreen()
+    {
+        try
+        {
+            if (form == null || !form.IsHandleCreated) return false;
+            if (!IsWindowVisible(form.Handle)) return false;
+            RECT r;
+            if (!GetWindowRect(form.Handle, out r)) return false;
+            if (r.L <= -1000 || r.T <= -1000) return false;
+            if (form.Opacity < 0.5) return false;
+            return r.R - r.L > 40 && r.B - r.T > 40;
+        }
+        catch { return false; }
+    }
+
     static void ParkPrepared()
     {
         try
@@ -1604,7 +1659,18 @@ static class P
             // is an invisible click-eater over DSH (LWA_ALPHA does not make it
             // click-through). Keep it parked off-screen; the later dot/owner
             // restore path repositions it (ShowMiniWindow / RestoreMiniForOwner).
-            if (!Visible || PreparedHidden || ownerAutoHidden || suspended) return;
+            // f64：旧代码在这里静默 return，只要 Visible / ownerAutoHidden / suspended
+            // 任一为假就永远不恢复（而 settingsHidden 已被上面清成 false，下一轮
+            // SyncSuspend 不会再调本函数）——小屏就此永久钉在屏外，绿点常绿。
+            // 现在：mini 里陈旧的 suspended 直接清掉；确实不该显示（用户主动隐藏 /
+            // DSH 最小化）时保持停靠，但留下日志，交给 /show 或 RestoreMiniForOwner 恢复。
+            if (suspended) { suspended = false; W_("clear stale suspended in restore"); }
+            if (!Visible || PreparedHidden || ownerAutoHidden)
+            {
+                W_("settings closed: still parked visible=" + Visible + " prepared=" + PreparedHidden +
+                   " ownerAuto=" + ownerAutoHidden);
+                return;
+            }
             SetWindowPos(form.Handle, IntPtr.Zero, MiniRect.X, MiniRect.Y, MiniRect.Width, MiniRect.Height,
                          SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -2690,6 +2756,8 @@ static class P
         }
 
         if (Mode != "mini") return;
+        // f64：mini 不存在 suspended 语义，陈旧值在这里顺手清掉（见 SyncSuspend / FinishMini）。
+        if (suspended) suspended = false;
         // 设置关掉后 Windows 有时把前台交给无激活的小屏窗体；把焦点还给 DSH，
         // 否则用户看起来是“小屏还在，但键盘打不进对话”。
         IntPtr fg = GetForegroundWindow();
@@ -2703,9 +2771,13 @@ static class P
         // owner 矩形会抖一帧，旧代码一次误判就 ShowWindow(SW_HIDE) 并置
         // ownerAutoHidden，而 FollowOwnerMove 见到该标志就彻底不跟，恢复条件又
         // 很难再满足 —— 小屏就此消失。这里要求异常连续保持 >=180ms 才收起。
+        // f64（用户 bug：一录屏 / 一截屏，小屏就自动隐藏，绿点亮起且再点也不出来）：
+        // 只认「DSH 自己不可用」（退出 / 最小化 / cloak）。不再枚举 z-order 判
+        // 「被别的窗口遮挡」——截图工具的全屏遮罩、录屏悬浮条、Game Bar、输入法候选
+        // 都会与 mini 矩形相交，旧逻辑会在用户录屏/截图那一刻把 ownerAutoHidden
+        // 置 true 并 SW_HIDE 小屏。小屏本来就是悬浮窗，浮在其他窗口之上是预期行为。
         bool ownerUnhealthy = dshOwner == IntPtr.Zero || !IsWindow(dshOwner)
-            || !IsWindowVisible(dshOwner) || IsIconic(dshOwner) || IsCloaked(dshOwner)
-            || !OwnerVisibleAtMini();
+            || !IsWindowVisible(dshOwner) || IsIconic(dshOwner) || IsCloaked(dshOwner);
         if (ownerUnhealthy)
         {
             if (ownerBadSince == 0) ownerBadSince = Environment.TickCount;
@@ -2719,10 +2791,9 @@ static class P
     }
 
     /// <summary>
-    /// 小屏只有在 DSH 真的露在桌面上时才显示：枚举 DSH 上方的窗口，
-    /// 只要有一个别的应用和 mini 矩形相交，就收起。设置弹窗/按钮层同进程，忽略。
-    /// 不再用 GetForegroundWindow 一刀切：DSH 可能视觉上在前但焦点在豆包，
-    /// 也不能因为 DSH 在 z-order 上方就浮到真正盖住它的软件上面。
+    /// f64：本函数已从 ownerUnhealthy 中移除，不再决定小屏显隐（仅保留作诊断参考）。
+    /// 旧语义「枚举 DSH 上方窗口，任一其他进程窗口与 mini 相交就收起」在录屏/截屏时
+    /// 必然误伤：截图工具的全屏遮罩、录屏悬浮条、Game Bar 都属于「其他进程窗口」。
     /// </summary>
     static bool OwnerVisibleAtMini()
     {
@@ -3206,7 +3277,12 @@ static class P
                 if (srcBig.Width > 2 && srcBig.Height > 2)
                 {
                     // 先把快照抓下来；底图要等宿主隐藏后再抓，避免把大窗自己拍进背景。
-                    animCanvas = Rectangle.Union(Rectangle.Union(srcBig, target), Screen.FromRectangle(srcBig).WorkingArea);
+                    // f64：动画画布只铺「大窗 ∪ 小屏」的包围盒，不再 Union(..., WorkingArea)。
+                    // 旧画布铺满整个工作区，缩回小屏时整块屏幕都被一张 TOPMOST 截图盖住
+                    // 重绘——用户看到的「缩回小屏又整屏缩放一下 / 残影」。
+                    animCanvas = Rectangle.Union(srcBig, target);
+                    animCanvas.Inflate(4, 4);
+                    animCanvas = Rectangle.Intersect(animCanvas, SystemInformation.VirtualScreen);
                     snapshot = CaptureRdp(srcBig);
                 }
             }
@@ -3283,6 +3359,9 @@ static class P
     static void FinishMini(Rectangle r, bool keepHidden = false)
     {
         Mode = "mini";
+        // f64：大窗 + 设置开着时缩回小屏，suspended 会残留成 true 且再无机会清除。
+        // mini 没有挂起态，进入 mini 的第一时间清掉，后面的显示判定才不会被挡死。
+        suspended = false;
         // 小屏重新落位/从大窗缩回前，先读一次设置卡片；有就把洞提前挖好再 Show。
         SettingsCut = ReadSettingsPanel();
         DismissSettingsPeek(false);
@@ -3402,11 +3481,17 @@ static class P
                     finally
                     {
                         animRestoreHost = false;
-                        // 宿主刚 Show/刚设置 Opacity=1 时，RDP 可能还差一帧才画好；
-                        // 快照多盖 240ms，避免最后一瞬间露出白条、黑块或左上角裁切。
-                        var dismiss = new System.Windows.Forms.Timer { Interval = 320 };
+                        // f64：旧代码在动画结束后固定再盖 320ms 才撤快照层，用户看到的是一块
+                        // 滞后于真实窗口的冻结残影。改为最短 120ms（给宿主/RDP 一帧时间），
+                        // 若标题栏卷帘还在跑就等它收尾（每 60ms 复查，最长 600ms）。
+                        var dismiss = new System.Windows.Forms.Timer { Interval = 60 };
+                        int waited = 0;
                         dismiss.Tick += (s2, e2) =>
                         {
+                            waited += 60;
+                            bool revealing = titleRevealSnap == snap && titleRevealTimer != null;
+                            if (revealing && waited < 600) return;
+                            if (waited < 120) return;
                             dismiss.Stop();
                             dismiss.Dispose();
                             try { snap.Dismiss(); } catch { }
@@ -4891,7 +4976,7 @@ static class P
                 {
                     // 小屏的 RDP 画面经过缩放/硬件合成，CopyFromScreen 会抓到未缩放的 1:1
                     // 左上角裁切；抓宿主窗口本身才能得到小屏上真正看到的整张桌面。
-                    animCanvas = Rectangle.Union(from, Screen.FromRectangle(from).WorkingArea);
+                    // f64：动画画布在拿到终点 to 之后再算（只取 from∪to 的包围盒）。
                     snapshot = CaptureRdp(src);
                 }
             }
@@ -4987,12 +5072,6 @@ static class P
                 // 这里再藏一次，保证整个 380ms 动画期间只有快照层可见，没有标题栏和 RDP 旧画面。
                 ShowWindow(form.Handle, SW_HIDE);
                 ForceRdpLayout(form.ClientSize.Width, form.ClientSize.Height);
-                // 宿主已隐藏，抓底图；整块画布不透明，动画期间不会再从透明边缘闪白。
-                snapshot.PrepareForAnimation(animCanvas, from, false, true);
-                snapshot.SetFrameRect(from, 10);
-                Application.DoEvents();
-                // 快照必须盖住整块外框（含标题栏/边框），不能只盖客户区：
-                // 否则动画结束宿主 Show 出来时，白色标题栏会从快照上沿露出来，就是那几道白闪。
                 // f28 fix 3: end the zoom on the DWM VISIBLE frame, not form.Bounds.
                 // form.Bounds includes ~7px of invisible resize border per side, so
                 // the snapshot desktop ended up 7px wider than the real title bar:
@@ -5000,6 +5079,19 @@ static class P
                 // / client / RDP are still never touched -- only the snapshot draw rect.
                 Rectangle to = VisibleFrame(form);
                 if (to.Width < 2 || to.Height < 2) to = target;
+                // f64：动画画布只铺「起点 ∪ 终点」的包围盒，不再 Union(..., WorkingArea)。
+                // 旧画布铺满整个工作区并抓整屏底图（opaque=true），每次放大都会有一张
+                // 全屏 TOPMOST 截图层盖住整个桌面再重绘——用户看到的「整个屏幕被缩放一下」。
+                // 画布收小到包围盒后，动画只影响 from→to 经过的矩形区域，屏幕其余部分零改动。
+                animCanvas = Rectangle.Union(from, to);
+                animCanvas.Inflate(4, 4);
+                animCanvas = Rectangle.Intersect(animCanvas, SystemInformation.VirtualScreen);
+                // 宿主已隐藏，抓底图；整块画布不透明，动画期间不会再从透明边缘闪白。
+                snapshot.PrepareForAnimation(animCanvas, from, false, true);
+                snapshot.SetFrameRect(from, 10);
+                Application.DoEvents();
+                // 快照必须盖住整块外框（含标题栏/边框），不能只盖客户区：
+                // 否则动画结束宿主 Show 出来时，白色标题栏会从快照上沿露出来，就是那几道白闪。
                 ApplyWindowIcon();
                 W_("big animation " + from + " -> " + to + " (overlay-only)");
                 AnimateSnapshot(snapshot, from, to, 380, () =>

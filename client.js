@@ -636,7 +636,11 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                 if (state.status?.running) {
                   if (state.status.visible === false) {
                     await POST('dsh-virtual-desktop/show')
-                    setNote(NOTE_DEFAULT)
+                    // f64：设置开着时 /show 只记下「要显示」的意图（小屏与设置互斥会先
+                    // 停靠，关掉设置后立即恢复）；文案说清楚何时出现，别让用户以为没反应。
+                    setNote(settingsPanelOpen()
+                      ? '已恢复虚拟桌面：关闭设置面板后小屏会立即出现。'
+                      : NOTE_DEFAULT)
                   } else {
                     await POST('dsh-virtual-desktop/hide')
                     setNote('虚拟桌面已隐藏；再点一次「显示虚拟桌面」就能拿回来。')
@@ -1078,6 +1082,8 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                 // 圆点自己也带 aria-label，必须排除，否则会按「自己左边」每帧左跑。
                 if (el === dot.el || el === dot.tip) return false
                 if (el.closest?.('[data-dvd-dot], .dvd-tip')) return false
+                // f64：设置卡片/模态层里的按钮（「打开配置文件」、关闭 X 等）不是顶栏锚点。
+                if (el.closest?.(SETTINGS_PANEL_CLASS + ', [aria-modal="true"]')) return false
                 if (dock && (el === dock || dock.contains?.(el))) return false
                 if (!isVisiblePageEl(el)) return false
                 const r = el.getBoundingClientRect()
@@ -1965,6 +1971,12 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             // 圆点不隐藏、还要是绿色」。正常情况下 syncPage 已冻结归属、不会产生
             // pageAway=true；这条排除是兜底（例如上一轮遗留的 flag / 宿主重启补报）。
             if ((pageAwayOn === true || dot.status?.pageAway === true) && !settingsPanelOpen()) { hideDot(); return }
+            // f64（用户 bug：打开设置后绿点跑到设置卡片里，钉在「打开配置文件」旁边）：
+            // 设置弹窗打开时主顶栏被模态层盖住，锚点扫描会把设置里的按钮当作顶栏元素，
+            // 圆点于是被摆进设置卡片右上角，点了还只提示「先关设置面板」。
+            // 设置开着时直接隐藏圆点：开关虚拟桌面由设置里的「虚拟桌面」页签负责，
+            // 关掉设置后圆点按原位置回来。（f53 的「设置开着圆点仍可见」就此作废。）
+            if (settingsPanelOpen()) { hideDot(); return }
             // f63/取证：右侧栏首次展开 → 自动 dump 一次真实 DOM（一次性、限量；
             // 只读 querySelector，不影响任何定位逻辑）。
             if (!surveyAuto.side) {

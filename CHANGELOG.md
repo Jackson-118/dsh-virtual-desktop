@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f64（2026-12-16 四个真实 bug 修复；暂停发布中）
+
+- **绿点跑进设置卡片**（`client.js`）：`settingsPanelOpen()` 时 `tickDot()` 直接隐藏圆点（开关虚拟桌面由设置里的「虚拟桌面」页签负责）；`dotAnchor()` 同时排除 `.AnXs9G_panel` / `aria-modal` 容器内按钮，不再把「打开配置文件」/ 关闭 X 当锚点。
+- **设置关闭后小屏不出来、绿点永远点不动**：`suspended` 只在 big 分支被清除，大窗+设置开着缩回小窗后会永久残留 → `FinishMini` / `SyncSuspend` mini 分支 / `RestoreFromSettings` / `SyncOwnerState` 均清陈旧值；`RestoreFromSettings` 不再静默 return，留下原因日志；新增 `MiniShowWatchdog()`（300ms 节流，follow 定时器内）：本该显示却不在屏上（非停靠、非隐藏、无设置/挂起/页面/owner 遮罩）时重放 `ShowMiniWindow()` 自愈。设置里点「显示虚拟桌面」的提示改为「关闭设置面板后小屏会立即出现」。
+- **录屏 / 截屏导致小屏自动隐藏**：`SyncOwnerState` 的 `ownerUnhealthy` 去掉 `!OwnerVisibleAtMini()`（不再按 z-order 判「被其他进程窗口遮挡」），只认 DSH 退出 / 最小化 / cloak。截图工具全屏遮罩、录屏悬浮条、Game Bar 不再触发 `HideMiniForOwner`。
+- **小屏↔窗口模式切换整屏缩放 / 残影**：`EnterBig` / `EnterMini` 的动画画布由 `Union(..., WorkingArea)` 整块工作区收窄为 `from ∪ to` 的包围盒（+4px 安全边，与 VirtualScreen 相交），不再每次切换都铺一张全屏 TOPMOST 截图层；`AnimateSnapshot` 收尾撤层从固定 320ms 改为最短 120ms，并等标题栏卷帘结束后立即撤掉（最长 600ms）。进程 DPI 虚拟化保持原设计，本轮不改。
+
 ## 0.5.22 · f63（2026-12-15 当前部署；f55 → f63）
 
 - **部署状态（2026-12-15 23:00）**：`tools/dsvd.exe` 130,560 B、`tools/guestkey.exe` 31,232 B（tag `f63-edge`）已覆盖开发目录与安装目录；DSH 无 `--remote-debugging-port` 重启；子会话 #13 已运行 f63-edge `guestkey`；GitHub `main` = `33db551`。
