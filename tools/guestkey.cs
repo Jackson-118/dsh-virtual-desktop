@@ -14,9 +14,11 @@ static class GuestKey
     // guestkey.log 启动行可见，用来判断子会话里跑的是不是带自动化命令的新版
     //（旧版对新命令静默忽略，靠 PING 探活 + 版本戳定位"没生效"）。
     // f59/问题C：新增 EDGE 命令（子会话内启动独立 profile 的 Edge）→ 版本戳升级。
+    // f60/点图标：新增 FIXEDGE 命令（把子会话 Edge .lnk 改成独立 profile 参数，宿主
+    // 连线后自动发一次）→ 版本戳升级到 f60-edge。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f59-edge";
+    const string BuildTag = "f60-edge";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -146,6 +148,7 @@ static class GuestKey
     //     KU <vk>             虚拟键抬起
     //     KILLAPPS            f43 退出清理：结束本会话用户应用，回一行 KILLAPPS_DONE N
     //     EDGE                f59 启动独立 profile 的 Edge（子会话内 Process.Start）
+    //     FIXEDGE             f60 修正子会话 Edge 快捷方式参数（点图标也走独立 profile）
     //   未知命令只记日志、不注入，与旧版 guestkey 的静默忽略语义一致。
     // ==================================================================
 
@@ -441,7 +444,119 @@ static class GuestKey
     }
 
     /// <summary>
-    /// 自动化命令分发入口。只处理 f41 新增命令；PING 保持"无副作用"语义（仅记存活），
+    /// f60/点图标：把子会话里所有指向 msedge.exe 的快捷方式（Public Desktop / 用户
+    /// Desktop / Start Menu / Quick Launch / 任务栏固定项）的 Arguments 改成
+    /// --user-data-dir=&lt;LOCALAPPDATA&gt;\EdgeVD --no-first-run，让「手动点图标」这条
+    /// 启动路径与 f59 的 vd_open_edge 走同一份独立个人资料，不再与主会话 Edge 抢
+    /// 默认 User Data\lockfile（f57 §29.4 已核实真因）。
+    ///
+    /// 关键性质：
+    ///  1) 幂等：Arguments 已含 --user-data-dir= 的 .lnk 直接跳过，重复执行无害 ——
+    ///     Edge 升级重建快捷方式后，宿主下次连线再跑一次即可自愈；
+    ///  2) 白名单：只扫标准快捷方式目录、只改 TargetPath 以 msedge.exe 结尾的 .lnk，
+    ///     任何一个改不动都只记日志，绝不让管道处理器抛异常退出；
+    ///  3) 零新增引用：WScript.Shell COM 用 Type.GetTypeFromProgID + 反射调用，
+    ///     BindingFlags/ReleaseComObject 都在既有 mscorlib 引用集里（csc 在本机被
+    ///     安全策略拦截，必须保证 /r: 与 f59 完全一致，无法实编验证）；
+    ///  4) 一次性配置修正：不改注册表、不注入输入、不启停任何进程。
+    ///
+    /// 已知取舍（如实记录）：主/子会话是同一 Windows 用户，快捷方式目录共享 ——
+    /// 因此真实桌面以后点 Edge 图标也会走这份 EdgeVD 独立 profile；但**正在运行的
+    /// 主会话 Edge 进程与其默认 profile 一字节不碰**（本函数只重写 .lnk 文本）。
+    /// 原始 Arguments 写进 guestkey.log（oldArgs='...'），可手工改回。
+    /// </summary>
+    static void DoFixEdgeShortcuts()
+    {
+        string profile = "";
+        string args = "";
+        try
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(local)) { Log("automation FIXEDGE failed: no LOCALAPPDATA"); return; }
+            profile = Path.Combine(local, "EdgeVD");
+            try { Directory.CreateDirectory(profile); } catch (Exception de) { Log("automation FIXEDGE mkdir warn " + de.Message); }
+            args = "--user-data-dir=\"" + profile + "\" --no-first-run";
+        }
+        catch (Exception e) { Log("automation FIXEDGE failed early " + e.GetType().Name + " " + e.Message); return; }
+
+        Type shellType = null;
+        object shell = null;
+        try
+        {
+            shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) { Log("automation FIXEDGE failed: WScript.Shell COM unavailable"); return; }
+            shell = Activator.CreateInstance(shellType);
+        }
+        catch (Exception e) { Log("automation FIXEDGE failed COM " + e.GetType().Name + " " + e.Message); return; }
+        if (shell == null) { Log("automation FIXEDGE failed: WScript.Shell COM null"); return; }
+
+        // 候选目录：只取「当前用户 + Public」的标准快捷方式位置，不递归到无关目录。
+        var dirs = new System.Collections.Generic.List<string>();
+        string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) ?? string.Empty;
+        string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData) ?? string.Empty;
+        AddIfDir(dirs, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        AddIfDir(dirs, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+        if (roaming.Length > 0)
+        {
+            AddIfDir(dirs, Path.Combine(roaming, "Microsoft", "Windows", "Start Menu", "Programs"));
+            AddIfDir(dirs, Path.Combine(roaming, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar"));
+            AddIfDir(dirs, Path.Combine(roaming, "Microsoft", "Internet Explorer", "Quick Launch"));
+        }
+        if (common.Length > 0)
+            AddIfDir(dirs, Path.Combine(common, "Microsoft", "Windows", "Start Menu", "Programs"));
+
+        int scanned = 0, patched = 0, skipped = 0, failed = 0;
+        System.Reflection.BindingFlags mf = System.Reflection.BindingFlags.InvokeMethod;
+        System.Reflection.BindingFlags gp = System.Reflection.BindingFlags.GetProperty;
+        System.Reflection.BindingFlags sp = System.Reflection.BindingFlags.SetProperty;
+        foreach (string dir in dirs)
+        {
+            string[] lnks;
+            try { lnks = Directory.GetFiles(dir, "*.lnk", SearchOption.TopDirectoryOnly); }
+            catch (Exception e) { Log("automation FIXEDGE scan failed dir=" + dir + " " + e.GetType().Name); continue; }
+            foreach (string lnk in lnks)
+            {
+                scanned++;
+                object sc = null;
+                try
+                {
+                    // CreateShortcut 对已存在的 .lnk 是「打开并载入」，Save 才写回。
+                    sc = shellType.InvokeMember("CreateShortcut", mf, null, shell, new object[] { lnk });
+                    string target = "";
+                    try { object tv = shellType.InvokeMember("TargetPath", gp, null, sc, null); target = tv == null ? "" : tv.ToString(); } catch { }
+                    if (string.IsNullOrEmpty(target) ||
+                        !target.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase)) { skipped++; continue; }
+                    string cur = "";
+                    try { object cv = shellType.InvokeMember("Arguments", gp, null, sc, null); cur = cv == null ? "" : cv.ToString(); } catch { }
+                    if (cur.IndexOf("--user-data-dir=", StringComparison.OrdinalIgnoreCase) >= 0) { skipped++; continue; }
+                    shellType.InvokeMember("Arguments", sp, null, sc, new object[] { args });
+                    shellType.InvokeMember("Save", mf, null, sc, null);
+                    patched++;
+                    Log("automation FIXEDGE patched " + lnk + " oldArgs='" + cur + "' newArgs='" + args + "'");
+                }
+                catch (Exception e)
+                {
+                    failed++;
+                    Log("automation FIXEDGE patch failed " + lnk + " " + e.GetType().Name + " " + e.Message);
+                }
+                finally { try { if (sc != null && Marshal.IsComObject(sc)) Marshal.ReleaseComObject(sc); } catch { } }
+            }
+        }
+        try { if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell); } catch { }
+        Log("automation FIXEDGE done scanned=" + scanned + " patched=" + patched + " skipped=" + skipped
+            + " failed=" + failed + " profile=" + profile);
+    }
+
+    /// <summary>f60：把一个候选快捷方式目录加入扫描列表（不存在/配置缺失则忽略）。</summary>
+    static void AddIfDir(System.Collections.Generic.List<string> list, string dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        try { if (Directory.Exists(dir)) list.Add(dir); } catch { }
+    }
+
+    /// <summary>
+    /// 自动化命令分发入口。f41 起新增自动化命令、f43 KILLAPPS、f59 EDGE、
+    /// f60 FIXEDGE 均走这里；PING 保持"无副作用"语义（仅记存活），
     /// 其余未知命令只记日志不注入。
     /// </summary>
     /// <param name="raw">管道收到的一整行（已由 ReadLine 去行尾）。</param>
@@ -529,6 +644,12 @@ static class GuestKey
                 DoOpenEdge();
                 break;
 
+            case "FIXEDGE":
+                // f60/点图标：宿主连线后自动发一次（幂等）。只改子会话里 msedge.exe
+                // 的 .lnk 参数，让手动点图标走 EdgeVD 独立 profile；不改进程、不注入。
+                DoFixEdgeShortcuts();
+                break;
+
             case "PING":
                 // 既有探活命令：零副作用（不注入任何输入），仅落一行存活日志方便排障
                 Log("automation PING alive");
@@ -551,7 +672,8 @@ static class GuestKey
             if (!created) { Log("already running session " + me); return; }
             Log("start session " + me + " console " + console);
             // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
-            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,PING");
+            // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
+            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             while (true)
             {
                 try

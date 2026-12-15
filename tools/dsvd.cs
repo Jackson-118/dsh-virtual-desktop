@@ -114,7 +114,8 @@ static class P
     static string GuestKeyVersionFile = Path.Combine(DeployDir, "guestkey.version");
     // 必须与 tools/guestkey.cs 的 BuildTag 一字不差（guestkey.log 启动行可 grep 到）。
     // f59/问题C：新增 EDGE 命令，tag 升到 f59-edge；子会话需重登一次才会加载新 guestkey。
-    const string GuestKeyBuildTag = "f59-edge";
+    // f60/点图标：新增 FIXEDGE 命令（修正 Edge .lnk 参数），tag 升到 f60-edge。
+    const string GuestKeyBuildTag = "f60-edge";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -253,6 +254,10 @@ static class P
     // （localhost 上首帧通常 <200ms 到达；TickMiniReveal 注释自证「头 1.2 秒
     // RDP 首帧可能是黑的」，时间门是 f33 既定哲学）。1→0→1 抖动会正确重置。
     static DateTime rdpOneSince = DateTime.MinValue;
+    // f60/点图标：每次成功连上子会话都排队一次 FIXEDGE（幂等），让手动点 Edge
+    // 图标也走 %LOCALAPPDATA%\EdgeVD 独立 profile。只在 PING 确证管道可用后才入队，
+    // 连上/重登/Edge 升级重建 .lnk 都能自愈；旧 guestkey 收到会静默忽略，无害。
+    static bool edgeShortcutFixPending = false;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct CREDENTIAL
@@ -862,7 +867,20 @@ static class P
         t.IsBackground = true; t.Start();
         keyQueue.Add("PING");
         var ping = new System.Windows.Forms.Timer { Interval = 3000 };
-        ping.Tick += (s, e) => keyQueue.Add("PING");
+        ping.Tick += (s, e) =>
+        {
+            // f60/点图标：PING 探活确认通道可用后，在同一条 pipe 顺手补一次 FIXEDGE
+            //（guestkey 侧幂等；不新开连接、不占 UI 线程额外预算）。
+            // 必须排在 PING 入队之前判断：此刻 guestAlive 反映的是上一轮 PING 的结果，
+            // 刚断线时它是 false → 本轮只发 PING，下一轮确活后再补 FIXEDGE，不会丢。
+            if (edgeShortcutFixPending && guestAlive)
+            {
+                edgeShortcutFixPending = false;
+                keyQueue.Add("FIXEDGE");
+                W_("edge shortcut fix queued to child session (f60)");
+            }
+            keyQueue.Add("PING");
+        };
         ping.Start();
     }
 
@@ -1145,7 +1163,14 @@ static class P
         }
         int state = -1;
         try { state = Convert.ToInt32(ocx.GetType().InvokeMember("Connected", System.Reflection.BindingFlags.GetProperty, null, ocx, null)); } catch { }
-        if (state == 1 && RdpState != 1) rdpOneSince = DateTime.Now; // f34 fix 2: 连接建立时刻（抖动重置）
+        if (state == 1 && RdpState != 1)
+        {
+            rdpOneSince = DateTime.Now; // f34 fix 2: 连接建立时刻（抖动重置）
+            // f60/点图标：连接建立（含用户重登子会话）→ 排队一次快捷方式修正。
+            // 真正入队要等 PING 确认管道活着（见 InstallKeyHook 的 ping.Tick），
+            // 避免刚连上时 guestkey 尚未起来、命令写进黑洞后丢失。
+            edgeShortcutFixPending = true;
+        }
         RdpState = state; // f34 fix: 供 RestoreFromSettings 恢复门判定 RDP 就绪状态
         // f52/B1：连接建立后一次性 dump ax 的全部子窗口(class+rect)，确认鼠标真正落在哪个子窗口上。
         if (state == 1 && !dumpedChildren) { dumpedChildren = true; DumpAxChildren(); }
@@ -3701,6 +3726,8 @@ static class P
     //     TX <utf8 文本> / KD vk / KU vk / PING
     //     KILLAPPS（f43，仅 OwnerExitWatchdog 4s 出口使用，带 KILLAPPS_DONE N 确认）
     //     EDGE（f59，问题C：子会话内启动 --user-data-dir=%LOCALAPPDATA%\EdgeVD 的 Edge）
+    //     FIXEDGE（f60，连线后经 keyQueue 自动发一次：修子会话 Edge .lnk 参数 →
+    //              手动点图标也走 EdgeVD 独立 profile；幂等、不新开管道）
     //   坐标：工具发「子会话像素」，宿主换算成 0~65535 归一化绝对值再下发。
     // ==================================================================
 
