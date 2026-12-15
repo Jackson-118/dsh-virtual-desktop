@@ -34,24 +34,38 @@
 
 1. 打开 DSH，点击左侧栏的「插件」。
 2. 点击右上角「添加插件」→「安装第三方插件」。
-3. 粘贴下面的地址：
+3. 粘贴包名：
 
    ```text
-   https://github.com/Jackson-118/dsh-virtual-desktop.git
+   @manbaout-08/dsh-virtual-desktop
    ```
 
 4. 点击「安装」，完成后点击「立即启用」。
 5. 重启 DSH。
 
-> 从 Git 地址安装时，电脑上需要有 **Git for Windows**，并确保 `git` 已加入 PATH。
-
 也可以在终端里安装：
+
+```sh
+dsh plugin --profile desktop add @manbaout-08/dsh-virtual-desktop
+```
+
+安装完成后重启 DSH。
+
+### 从 GitHub 安装（备用）
+
+如果插件页只接受 Git 地址，或需要使用 `main` 分支的最新代码：
+
+```text
+https://github.com/Jackson-118/dsh-virtual-desktop.git
+```
+
+或：
 
 ```sh
 dsh plugin --profile desktop add github:Jackson-118/dsh-virtual-desktop
 ```
 
-安装完成后重启 DSH。
+> 从 Git 地址安装时，电脑上需要有 **Git for Windows**，并确保 `git` 已加入 PATH。
 
 ### 安装后确认
 
