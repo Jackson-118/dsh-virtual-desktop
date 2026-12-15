@@ -1181,8 +1181,22 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
           /* f47: 单帧左移硬上限。f46 的「锁定 + 单次落空沿用旧目标 + 障碍双确认」
              组合出现过「圆点一路左飞很远」的回归；这里给避让结果加最后一道保险：
              无论上游算出什么目标，圆点每帧最多左移 60px，任何失控最多表现为
-             几帧快速滑行后停住，绝不会瞬移消失。 */
-          const BG_MAX_LEFT_STEP = 60
+             几帧快速滑行后停住，绝不会瞬移消失。
+             f63: 从 60px 收紧到 24px。真机「飞到左侧栏中部」（截图1 x≈232）就是
+             多帧累积：60px/帧 × 3 帧可达 180px，圆点能滑出顶栏带。24px/帧配合
+             f63 的布局剧变守门员（见 LAYOUT_JUMP_PX），连续 3 帧最多 72px 且落点
+             始终在锚点附近；右移仍不设限（胶囊消失回锚点原位一帧到位）。 */
+          const BG_MAX_LEFT_STEP = 24
+          /* f63/修复①：布局剧变守门员参数。锚点（⋮/检查更新）单帧位移超过
+             LAYOUT_JUMP_PX = 布局剧变（右栏开合、顶栏重建、换页动画）——这正是
+             「点右栏按钮圆点乱飘后消失」的来源：f51 的 data-sidebar-right-open
+             判定要等 React 状态提交后若干帧才生效，期间顶栏被挤压、锚点大幅移动，
+             圆点带着 0.22s transition 连续追赶，看起来就是乱飘。剧变当帧立刻原地
+             隐藏并静默 LAYOUT_SETTLE_MS，等布局稳定后按锚点重新定位；圆点绝不
+             参与连续飞行。 */
+          const LAYOUT_JUMP_PX = 80
+          const LAYOUT_SETTLE_MS = 300
+          let layoutGuard = { lastAnchor: null, suppressUntil: 0 }
           /* f59/问题A：硬下限。真机两次截图（含本轮用户重发的两张）像素完全一致——
              圆点 left=1006、可见胶囊 left=1095，净空 65px（期望 10px），与 §29 对 f56
              的判读一字不差；本轮 dot-diag(20:33) 又恰好是「无后台任务」态，无法直接判读
@@ -1289,6 +1303,12 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             // f47: 标签真的消失后丢弃探测缓存与稳定目标，下次出现走全新一次探测/落位。
             bgProbe = { at: -Infinity, hit: null }
             dot.stableTarget = null
+            // f63: 几何写入缓存一并重置 —— 标签消失后下一帧无条件按锚点原位重写
+            // style（不再受旧 lastLeft/lastTop 与 DOT_WRITE_MIN 去重的耦合影响）。
+            // 0.22s transition 仍然生效（transition 看的是 style 前后差，不看缓存），
+            // 所以「丝滑回锚点」保留，只是省掉「差值 ≤2px 被去重跳过写帧」的边角。
+            dot.lastLeft = null
+            dot.lastTop = null
             // f59: 胶囊收窄/消失后复位兜底日志闸门，下次再出现还能打一行诊断。
             dot.floorLogged = false
             try { console.debug('[dvd] dot avoid background tasks: cleared -> restore anchor') } catch {}
@@ -1326,6 +1346,9 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             }
             if (!dot.bgTaskActive) {
               dot.bgTaskActive = true
+              // f63/取证：胶囊首次出现 → 自动 dump 一次真实 DOM（queueSurvey 内部
+              // 等 400ms 动画稳定后执行；一次性，surveyAuto.bg 每会话只放行一次）。
+              if (!surveyAuto.bg) { surveyAuto.bg = true; queueSurvey('bg-task') }
               try {
                 // 一次性诊断：同时打印标签与锚点的 Y/X。f43-A 的 avoid 在真机上
                 // 没生效，下次判读这一行就能看出标签/锚点是否同排、是否命中。
@@ -1942,10 +1965,48 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             // 圆点不隐藏、还要是绿色」。正常情况下 syncPage 已冻结归属、不会产生
             // pageAway=true；这条排除是兜底（例如上一轮遗留的 flag / 宿主重启补报）。
             if ((pageAwayOn === true || dot.status?.pageAway === true) && !settingsPanelOpen()) { hideDot(); return }
+            // f63/取证：右侧栏首次展开 → 自动 dump 一次真实 DOM（一次性、限量；
+            // 只读 querySelector，不影响任何定位逻辑）。
+            if (!surveyAuto.side) {
+              try {
+                if (document.querySelector(SIDEBAR_OPEN_SEL)) {
+                  surveyAuto.side = true
+                  queueSurvey('sidebar-open')
+                }
+              } catch {}
+            }
             const anchor = dotAnchor()
             if (!anchor || !dotArmed()) { hideDot(); return }
             const rect = anchor.getBoundingClientRect()
             if (rect.width === 0 || rect.height === 0) { hideDot(); return }
+            /* f63/修复①（布局剧变守门员）：先算后台任务避让，再用锚点单帧位移判定
+               布局剧变。注意顺序与放行条件：
+               · 右栏开合会把锚点单帧推走一大段（侧栏宽度），f51 的
+                 data-sidebar-right-open 判定要等 React 提交后几帧才生效 —— 这段
+                 窗口期正是「点右栏按钮圆点乱飘后消失」的乱飘段。剧变当帧立即原地
+                 隐藏 + 重置全部避让状态 + 静默 300ms，圆点绝不连续飞行。
+               · 「后台任务 N」胶囊出现/消失也会让 ⋮ 回填/让位（锚点单帧移动约一个
+                 胶囊宽），但那是期望中的丝滑平移：胶囊出现锚点**右移**（守门员只看
+                 左移与纵向跳变，天然放行）；胶囊消失锚点左移但此时 wasBgTask=true 且
+                 avoid=null，显式放行（wasBgTask && !avoid）。 */
+            const wasBgTask = dot.bgTaskActive
+            const avoid = bgTaskTarget(rect)
+            const nowMs = Date.now()
+            if (layoutGuard.suppressUntil > nowMs) { hideDot(); return }
+            const prevAnchor = layoutGuard.lastAnchor
+            if (prevAnchor) {
+              const jumpedUp = Math.abs(rect.top - prevAnchor.top) > LAYOUT_JUMP_PX
+              const jumpedLeft = rect.left < prevAnchor.left - LAYOUT_JUMP_PX
+              if (jumpedUp || (jumpedLeft && !(wasBgTask && !avoid))) {
+                clearBgTaskState()
+                dot.stableTarget = null
+                layoutGuard.suppressUntil = nowMs + LAYOUT_SETTLE_MS
+                layoutGuard.lastAnchor = { left: rect.left, top: rect.top }
+                hideDot()
+                return
+              }
+            }
+            layoutGuard.lastAnchor = { left: rect.left, top: rect.top }
             if (dot.reveal === 'pending') beginDotReveal()
             if (!dot.el) buildDot()
             dot.el.style.display = 'flex'
@@ -1959,15 +2020,15 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
             let left = Math.round(Math.max(8, rect.left - gap))
             let top = Math.round(rect.top + (rect.height - DVD_DOT_SIZE) / 2)
             // f43-A: 后台任务标签出现时改用它左侧的位置；标签消失 → 回到上面的原算法。
-            const avoid = bgTaskTarget(rect)
+            // f63: avoid 计算已前移到布局剧变守门员之前（见上方注释），此处只消费结果。
             const mode = avoid ? 1 : 0
             if (avoid) { left = avoid.left; top = avoid.top }
             // f44 几何兜底：哪怕标签探测失效，只要目标矩形压住顶栏任何按钮/标签
             // 就自动左挪出净空。放在 avoid 之后，两种定位路径都受保护。
             left = avoidTopBarOverlap(left, top, avoid ? avoid.pillEl : null)
-            // f47: 单帧左移硬上限 —— 以「上一次真正写入的目标」为基准，任何一帧
-            // 最多左挪 60px。f46 回归里那种每帧左移几十 px 的连续左飞被彻底堵死：
-            // 就算某个上游环节算错，圆点最多快速滑行几帧后停住，不会瞬移消失。
+            // f47: 单帧左移硬上限 —— 以「上一次真正写入的目标」为基准。f63: 上限从
+            // 60px 收紧到 24px（BG_MAX_LEFT_STEP），连续左飞最多 3 帧 72px，配合上方
+            // 布局剧变守门员，「飞到左侧栏中部」的多帧累积轨迹被彻底封死。
             // （右移不设限：标签消失后丝滑回锚点原位仍然是一帧到位。）
             if (dot.lastLeft != null && left < dot.lastLeft - BG_MAX_LEFT_STEP) {
               left = dot.lastLeft - BG_MAX_LEFT_STEP
@@ -2332,12 +2393,202 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
           diagTimer = setInterval(writeDiag, 2000)
           writeDiag()
 
+          /* ---------- f63: 运行时 DOM 取证（__dvdSurvey） ----------
+             DSH 主界面是从远程 origin 加载的 Web 应用（asar 里没有主界面 DOM 源码），
+             静态逆向拿不到真实结构 —— 本函数在 DSH 渲染进程内直接采集「顶栏 /
+             后台任务胶囊 / 右侧栏 / 圆点自身」四段真实 DOM，经
+             POST dsh-virtual-desktop/survey 落盘 %TEMP%\vd\dom-survey.json，
+             供按真实类名精化圆点避让参数。这是长线基建：以后 DSH 改版都能复用。
+             硬约束：纯只读（不改任何元素、不触发任何点击）、一次性限量输出。
+             触发方式（三选一，可叠加）：
+               1) console / CDP 执行 window.__dvdSurvey('manual')
+               2) 「后台任务 N」胶囊首次出现 → 自动一次（surveyAuto.bg，每会话一次）
+               3) 右侧栏首次展开 → 自动一次（surveyAuto.side，每会话一次）
+             输出限量：顶栏按钮 ≤40 条、⋮ 相关 HTML 各 ≤4KB、胶囊 HTML ≤2KB、
+             祖先链 ≤8 层、侧栏候选 ≤20 条，整体 JSON < 30KB。 */
+
+          const surveyAuto = { bg: false, side: false }
+          let surveyPendingTrigger = ''
+          let surveyTimer = null
+
+          // 排程一次 dump：400ms 后执行（等入场动画/布局稳定，rect 才有判读价值）。
+          // 排程期间重复触发只更新 trigger 标记，不叠加定时器、不重复采集。
+          function queueSurvey(trigger) {
+            surveyPendingTrigger = trigger
+            if (surveyTimer) return
+            surveyTimer = setTimeout(() => {
+              surveyTimer = null
+              try { void __dvdSurveyRun(surveyPendingTrigger || 'auto') } catch {}
+            }, 400)
+          }
+
+          function __dvdSurveyRun(trigger) {
+            try {
+              // 通用小工具：rect 取整、元素摘要、祖先链（只读）
+              const rectOut = (r) => ({
+                left: Math.round(r.left), top: Math.round(r.top),
+                right: Math.round(r.right), bottom: Math.round(r.bottom),
+                width: Math.round(r.width), height: Math.round(r.height),
+              })
+              const brief = (el, textLen = 20) => {
+                if (!el || el.nodeType !== 1) return null
+                const r = el.getBoundingClientRect()
+                return {
+                  tag: el.tagName || '',
+                  cls: typeof el.className === 'string' ? el.className.slice(0, 160) : '',
+                  aria: el.getAttribute?.('aria-label') || '',
+                  title: el.getAttribute?.('title') || '',
+                  text: cleanText(el).slice(0, textLen),
+                  rect: rectOut(r),
+                }
+              }
+              const chainOf = (el, depth) => {
+                const chain = []
+                let cur = el?.parentElement
+                for (let i = 0; i < depth && cur && cur !== document.body; i += 1) {
+                  chain.push({
+                    tag: cur.tagName || '',
+                    cls: typeof cur.className === 'string' ? cur.className.slice(0, 160) : '',
+                    rect: rectOut(cur.getBoundingClientRect()),
+                  })
+                  cur = cur.parentElement
+                }
+                return chain
+              }
+
+              // ① 顶栏：与 dotAnchor 同一采样带（top<110、对话区内、排除圆点/侧栏）
+              const dock = getRightDock()
+              const convRight = dock ? dock.getBoundingClientRect().left - 2 : innerWidth
+              const topRaw = [...document.querySelectorAll('button, [role="button"], [aria-label], [title]')]
+                .filter((el) => {
+                  if (el === dot.el || el === dot.tip) return false
+                  if (el.closest?.('[data-dvd-dot], .dvd-tip')) return false
+                  if (dock && (el === dock || dock.contains?.(el))) return false
+                  if (!isVisiblePageEl(el)) return false
+                  const r = el.getBoundingClientRect()
+                  return r.top >= 0 && r.top < 110 && r.right <= convRight + 2 &&
+                    r.width >= 12 && r.height >= 12
+                })
+              const row = topRaw.slice(0, 40).map((el) => brief(el))
+              // ⋮（更多操作）：文案路径优先，几何兜底取最靠右
+              const sized = (el) => {
+                const r = el.getBoundingClientRect()
+                return r.width <= 64 && r.height <= 48 && r.right > innerWidth * 0.3
+              }
+              const moreEl =
+                topRaw.filter((el) => MORE_LABEL_RE.test(anchorLabel(el))).filter(sized)
+                  .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0] ||
+                topRaw.filter(sized)
+                  .sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0] ||
+                null
+              const more = moreEl ? {
+                self: brief(moreEl),
+                parentHtml: String(moreEl.parentElement?.outerHTML || '').slice(0, 4096),
+                grandHtml: String(moreEl.parentElement?.parentElement?.outerHTML || '').slice(0, 4096),
+                ancestors: chainOf(moreEl, 3),
+              } : null
+
+              // ② 「后台任务 N」胶囊：可见本体 outerHTML + 祖先链 class+rect
+              const hit = (bgProbe.hit && bgProbe.hit.el?.isConnected) ? bgProbe.hit : probeBgTask()
+              let bgTask
+              if (!hit) {
+                bgTask = { found: false, active: dot.bgTaskActive }
+              } else {
+                const pillEl = (hit.pillEl && hit.pillEl.isConnected) ? hit.pillEl : bgPillOf(hit.el)
+                bgTask = {
+                  found: true,
+                  active: dot.bgTaskActive,
+                  hitEl: brief(hit.el),
+                  pill: {
+                    ...brief(pillEl, 40),
+                    html: String(pillEl?.outerHTML || '').slice(0, 2048),
+                  },
+                  ancestors: chainOf(pillEl, 8),
+                  neighbor: hit.neighborEl && hit.neighborEl.isConnected ? brief(hit.neighborEl) : null,
+                }
+              }
+
+              // ③ 右侧栏：语义面板开态/关态 + 侧栏相关候选按钮（▯）特征
+              const panelEl = document.querySelector(SIDEBAR_PANEL_SEL)
+              const openEl = document.querySelector(SIDEBAR_OPEN_SEL)
+              const toggles = []
+              for (const el of document.querySelectorAll('button, [role="button"], [aria-label], [title]')) {
+                if (toggles.length >= 20) break
+                if (el === dot.el || el === dot.tip) continue
+                if (el.closest?.('[data-dvd-dot], .dvd-tip')) continue
+                const label = anchorLabel(el)
+                const ds = [...(el.attributes || [])]
+                  .filter((a) => String(a.name).indexOf('data-sidebar-right') === 0)
+                  .map((a) => a.name + '=' + a.value)
+                const r = el.getBoundingClientRect()
+                if (!SIDE_DOCK_LABEL_RE.test(label) && ds.length === 0) continue
+                if (r.width === 0 && r.height === 0 && ds.length === 0) continue
+                toggles.push({ ...brief(el), dataSidebar: ds, visible: isVisiblePageEl(el) })
+              }
+              const sidebar = {
+                semanticPanelExists: !!panelEl,
+                semanticOpen: !!openEl,
+                panel: openEl ? brief(openEl, 0) : null,
+                panelAttrs: panelEl
+                  ? [...panelEl.attributes].map((a) => a.name + '=' + a.value).slice(0, 12)
+                  : [],
+                toggles,
+              }
+
+              // ④ 圆点自身状态 + 布局剧变守门员当前值
+              const dotSection = {
+                exists: !!dot.el,
+                styleLeft: dot.el?.style.left || '',
+                styleTop: dot.el?.style.top || '',
+                display: dot.el?.style.display || '',
+                lastLeft: dot.lastLeft,
+                lastTop: dot.lastTop,
+                bgTaskActive: dot.bgTaskActive,
+                stableTarget: dot.stableTarget,
+                armed: dotArmed(),
+                layoutSuppressMsLeft: Math.max(0, layoutGuard.suppressUntil - Date.now()),
+                rect: dot.el ? rectOut(dot.el.getBoundingClientRect()) : null,
+              }
+
+              const payload = {
+                ts: new Date().toISOString(),
+                trigger,
+                viewport: { w: innerWidth, h: innerHeight, dpr: window.devicePixelRatio || 1 },
+                hash: String(window.location.hash || ''),
+                title: document.title,
+                pageAwayOn,
+                settingsOpen: settingsPanelOpen(),
+                topbar: { row, more },
+                bgTask,
+                sidebar,
+                dot: dotSection,
+              }
+              try {
+                console.debug('[dvd] f63 survey done trigger=' + trigger +
+                  ' → %TEMP%\\vd\\dom-survey.json (row=' + row.length +
+                  ', bgFound=' + !!bgTask.found + ', sideOpen=' + sidebar.semanticOpen + ')')
+              } catch {}
+              void POST('dsh-virtual-desktop/survey', payload).catch(() => {})
+              return payload
+            } catch (error) {
+              try { console.debug('[dvd] f63 survey failed: ' + String(error)) } catch {}
+              return { error: String(error) }
+            }
+          }
+
+          // console / CDP 入口：window.__dvdSurvey('manual')。返回 payload 摘要，
+          // 同时落盘；任何异常不影响其它功能。
+          window.__dvdSurvey = function dvdSurvey(trigger) {
+            return __dvdSurveyRun(typeof trigger === 'string' && trigger ? trigger : 'manual')
+          }
+
           const cleanup = () => {
             observer.disconnect()
             stopTimers()
             stopDot()
             clearInterval(pollTimer)
             if (diagTimer) clearInterval(diagTimer)
+            if (surveyTimer) { clearTimeout(surveyTimer); surveyTimer = null }
             document.removeEventListener('click', onDocumentClick, true)
             state.button?.remove()
             resetAll()

@@ -56,6 +56,9 @@ const VIEW_PATH = join(VD_DIR, 'view.json')
 // f50/诊断：前端 __dvdDotDebug() 快照落盘文件（覆盖写，始终保留最新一帧）。
 // 纯诊断用途，宿主其它逻辑一律不读，不影响任何定位状态。
 const DIAG_PATH = join(VD_DIR, 'dot-diag.json')
+// f63/取证：client.js __dvdSurvey() 的 DOM 结构 dump 落盘文件（一次性触发、限量输出）。
+// 与 dot-diag.json 同一通道约定：纯诊断用途，宿主其它逻辑一律不读，不影响任何状态。
+const SURVEY_PATH = join(VD_DIR, 'dom-survey.json')
 // f41/功能C：自动化命令队列（工具 → 宿主）。工具写 vd-cmd.json，宿主 Poll() 消费后
 // 删除它并回执 vd-result.json（按 seq 匹配）；截屏由宿主落盘 vd-cap.jpg。
 // 选文件队列而不是直接调宿主：宿主是另一个进程、另一个会话，且已有「文件总线」先例。
@@ -885,6 +888,23 @@ export function apply(ctx) {
     try {
       const snapshot = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
       writeFileSync(DIAG_PATH, JSON.stringify(snapshot, null, 2), 'utf8')
+    } catch {}
+    json(res, 200, { ok: true })
+  })
+
+  /* f63/取证（纯只读、无副作用）：client.js 的 __dvdSurvey() 把「顶栏 / 后台任务
+     胶囊 / 右侧栏 / 圆点自身」的真实 DOM 结构 POST 到这里，服务端覆盖写到
+     %TEMP%\vd\dom-survey.json。触发方式见 client.js f63 段：console / CDP 手动
+     调用 window.__dvdSurvey()，或后台任务胶囊首次出现 / 右侧栏首次展开时各自动
+     一次。客户端已限量（各段截断、整体 <30KB），readBody 上限 512KB 兜底；
+     整个 handler try/catch 全包，写失败静默返回 ok，绝不影响任何已有路由或
+     定位逻辑。 */
+  route('POST', '/dsh-virtual-desktop/survey', async (req, res) => {
+    const body = await readBody(req, 524288)
+    ensureDir()
+    try {
+      const snapshot = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+      writeFileSync(SURVEY_PATH, JSON.stringify(snapshot, null, 2), 'utf8')
     } catch {}
     json(res, 200, { ok: true })
   })
