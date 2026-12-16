@@ -1,5 +1,17 @@
 # Changelog
 
+## 未发布 · f80（2026-12-16 5 只虚拟鼠标并行各做各的；只保留光标平滑移动+点击按下，去掉路线/圆环/火花等背景特效）
+
+- **需求**：用户要求多鼠标并发（每个鼠标各干各的），移动/拖动时不要画路线/轨迹线；随后进一步明确不要「爆炸」特效——点击后背景不许出现圆环、放射火花、中心闪光/柔光等，只要像主桌面鼠标那样移动到哪、点击时轻微按下即可；滚动不要箭头，光标周围不要光晕/光圈。
+- **5 个独立虚拟鼠标（`tools/dsvd.cs` `CursorAnim`）**：单全局状态改为 5 个独立 `SlotState`（各自 HasPos/X/Y/Moving/Drag/Press 状态与淡出计时，全部空闲才停表藏层）；`assets/cursors/` 映射 1 蓝 blue、2 粉 pink、3 紫 purple、4 白 white、5 金 gold（新增 `gold.cur`，由 blue 素材像素重着色生成，替换暗底几乎看不见的黑光标；不再用金色光环补可见性）。
+- **极简动画（彻底去掉所有背景特效）**：删除 `DrawRipple`、`DrawScroll`、`DrawCursorHalo` 及 Ripple/ScrollFx 队列、拖影线/发光轨迹/流动箭头/起点终点光圈/八向火花/双圈/中心闪光；只保留光标本体 220ms easeOutCubic 平滑移动到目标点（`Move`/`Click`/`Scroll` 都先平滑滑过去，不跳）、点击时箭头自身 0.86→1.0 轻按回弹（150ms，连击按 160ms 间隔重复）、拖动时按住平滑移动（0.90 轻微压下）；拖动 startDelayMs 仍用于多鼠标并行顺序对齐。屏幕背景上不再绘制任何线条、圆环或粒子。
+- **宿主协议与插件 API**：`dsvd.cs` 支持 move/click/scroll/drag 的 `cursor=1..5`，新增 `parallel` 命令（plan 行协议 `move|slot|x|y`、`click|slot|x|y|b|count`、`scroll|slot|x|y|delta`、`drag|slot|x1|y1|x2|y2|b`；同次不允许重复 cursor，最多 16 条；非 drag 同轮并发、多 drag 按 440ms 排队与 guestkey 单输入队列一致）。`index.js` 为单工具增加 `cursor` 参数并新增第 13 个工具 `vd_parallel(mouse1..mouse5)`（至少 2 只鼠标），更新所有工具描述与 README 为「1 蓝 2 粉 3 紫 4 白 5 金；只动光标，不画背景特效/轨迹线」。`package.json` 0.5.35，构建标签仍 `f80-multi`。
+- **编译**：`csc` exit=0；`tools/dsvd.exe` 158,720 B（SHA256 前 12 `DB5B29C46A9E`）；`tools/guestkey.exe` 48,128 B（SHA256 前 12 `2ED44708B2B6`，f80 二修未改 guestkey）；`node --check index.js` 通过。
+- **实测（真实子会话）**：
+  - session 53：dsvd 连接新建子会话，guestkey 自动拉起（`guestkey build f80-multi`）；`parallel` 5 鼠标落位/并行移动/并行点击、`drag cursor=1`、混合 `parallel`（drag/move/click/scroll/move）、单工具 `click cursor=2` 全部 `ok:true`；dsvd.log 记 `automation parallel ok n=5` / `automation drag ok n=1` / `automation click ok n=1`，guestkey.log 记 `automation M/MC/W/DRAG`，证明 5 鼠标并行输入链路与 guestkey 协议真实可用。
+  - 最终克制版视觉抓帧（真实连上子会话 38 的 dsvd，320×180 mini 窗口抓 121 帧，见证据 31）：`00_placed` 5 个彩色光标（蓝/粉/紫/白/金）同屏；`01_parallel_move` 5 个光标同时平滑移动、无轨迹线；`02_parallel_click` 原位点击仅光标自身按一下，背景无圆环/火花/闪光；`03_drag_noline` 单光标拖动中段无轨迹/光圈；`04_mixed_parallel` 拖/移/点/滚/移 5 只并行同屏；`05_click_cursor2` 单工具 cursor=2 生效。该轮为隔离测试用 dummy 宿主，Windows 偶发未执行 Run/Startup 启动项，guestkey 未在该子会话拉起，因此命令回执为 `guest-not-alive`（不影响宿主 CursorAnim 光标本体绘制）；同版本 guestkey 真实输入链路以上一轮 session 53 全部 `ok:true` 为准。
+- **部署与清理**：`index.js`/`package.json`/`README.md`/`CHANGELOG.md`/`tools/dsvd.cs`/`tools/dsvd.exe`/`tools/guestkey.cs`/`tools/guestkey.exe`/`tools/assets/cursors/gold.cur` 同步到 `C:\Users\19172\.dsh\plugins\dsh-virtual-desktop` 与 `C:\Users\19172\.dsh\profiles\desktop\node_modules\@manbaout-08\dsh-virtual-desktop`；`%APPDATA%\dsh-virtual-desktop\guestkey.exe` 为 48,128 B / `guestkey.version`=`f80-multi`。测试探针 Run 键、Startup 快捷方式、计划任务与 vdprobe.exe 已清除，`UserInitMprLogonScript` 已恢复为 guestkey 路径，测试 dummy 宿主窗口与残留子会话已清理。
+
 ## 未发布 · f79（2026-12-16 虚拟桌面看不到鼠标点击/拖动动画；打开虚拟桌面后腾讯电脑管家等托盘软件跑到子会话、主桌面图标消失）
 
 - **动画问题根因**：f54/f56/f57/f59 的旧实现只有极轻微的移动/点击/滚动提示（点击涟漪 alpha 58、半径 8→20px，光标压到 10~11px），观感几乎不可见；且没有拖动工具/拖动协议，AI 在 Blender 等场景里拖拽时只能靠脚本或拆成移动，虚拟桌面不显示任何拖动轨迹。

@@ -70,7 +70,7 @@ const CREDWPF = join(here, 'tools', 'credwpf.exe')
 // f71：必须与 tools/dsvd.cs 的 GuestKeyBuildTag / guestkey.cs 的 BuildTag 一致。
 // DSH 卸载重装/热重载插件后旧 dsvd.exe 可能还活着（还是旧 guestkey / 旧弹窗守卫），
 // spawnHost 发现 status.json 里的 build 不是这个值，就先停旧宿主再起新版。
-const EXPECTED_HOST_BUILD = 'f79-anim'
+const EXPECTED_HOST_BUILD = 'f80-multi'
 
 const DEFAULT_SETTINGS = {
   width: 0,          // 0 = 跟随屏幕工作区
@@ -364,6 +364,11 @@ function automationErrorText(out) {
   if (code.startsWith('unknown-op')) return '宿主不认识这条命令（host 版本可能比插件旧）：请重新编译并部署 dsvd.exe。'
   if (code === 'bad-x' || code === 'bad-y') return '坐标必须是数字（子会话桌面像素，用 vd_screen 返回的 width/height = 桌面分辨率）。'
   if (code === 'empty-text') return 'vd_type 的 text 是空的。'
+  if (code === 'empty-plan') return 'vd_parallel 没有收到任何动作；至少填写 mouse1~mouse5 中的一个。'
+  if (code === 'bad-cursor') return 'vd_parallel 里的鼠标编号必须是 1~5。'
+  if (code.startsWith('duplicate-cursor')) return 'vd_parallel 同一次调用里一个鼠标只能有一条动作；同一只鼠标多步操作请分多次调用。'
+  if (code === 'too-many-actions') return 'vd_parallel 一次动作太多（单次每只鼠标一条，最多 5 条）。'
+  if (code.startsWith('bad-action')) return 'vd_parallel 动作格式不正确：' + code + '。动作格式：move x y / click x y [按键] / drag x1 y1 x2 y2 [按键] / scroll x y delta。'
   return '自动化命令失败：' + code
 }
 
@@ -435,6 +440,76 @@ async function sendCommand(op, args = {}, limitMs = CMD_TIMEOUT_MS) {
 function readCoord(value) {
   const n = Number(value)
   return Number.isFinite(n) ? Math.round(n) : null
+}
+
+/** f80：虚拟鼠标编号 1~5，默认 1 号（蓝色）。 */
+function readCursorId(value) {
+  if (value === undefined || value === null || value === '') return { id: 1 }
+  const n = Number(value)
+  if (!Number.isFinite(n) || Math.round(n) < 1 || Math.round(n) > 5) {
+    return { error: '虚拟鼠标编号 cursor 必须是 1~5（1 蓝、2 粉、3 紫、4 白、5 金）。' }
+  }
+  return { id: Math.round(n) }
+}
+
+/** f80：把 vd_parallel 的 mouseN 动作串解析成宿主可读的 plan 行。 */
+function parseMouseAction(text, cursorId) {
+  const raw = String(text ?? '').trim()
+  if (!raw) return null
+  const parts = raw.split(/\s+/)
+  const op = parts[0].toLowerCase()
+  if (op === 'move' && parts.length === 3) {
+    const x = readCoord(parts[1])
+    const y = readCoord(parts[2])
+    if (x === null || y === null) return { ok: false, error: 'move 需要数字坐标 x y' }
+    return { ok: true, cursor: cursorId, plan: 'move|' + cursorId + '|' + x + '|' + y, summary: '移到 (' + x + ',' + y + ')' }
+  }
+  if (op === 'click' && (parts.length === 3 || parts.length === 4)) {
+    const x = readCoord(parts[1])
+    const y = readCoord(parts[2])
+    if (x === null || y === null) return { ok: false, error: 'click 需要数字坐标 x y' }
+    const button = String(parts[3] ?? 'left').trim().toLowerCase()
+    let b = 0
+    let count = 1
+    if (button === 'right') b = 1
+    else if (button === 'middle') b = 2
+    else if (button === 'double') { b = 0; count = 2 }
+    else if (button !== 'left') return { ok: false, error: 'click 的按键只接受 left / right / middle / double' }
+    return {
+      ok: true, cursor: cursorId,
+      plan: 'click|' + cursorId + '|' + x + '|' + y + '|' + b + '|' + count,
+      summary: '点击 (' + x + ',' + y + ') ' + (button === 'double' ? '双击' : button),
+    }
+  }
+  if (op === 'drag' && (parts.length === 5 || parts.length === 6)) {
+    const x1 = readCoord(parts[1])
+    const y1 = readCoord(parts[2])
+    const x2 = readCoord(parts[3])
+    const y2 = readCoord(parts[4])
+    if (x1 === null || y1 === null || x2 === null || y2 === null) return { ok: false, error: 'drag 需要四个数字坐标 x1 y1 x2 y2' }
+    const button = String(parts[5] ?? 'left').trim().toLowerCase()
+    const b = button === 'right' ? 1 : button === 'middle' ? 2 : button === 'left' ? 0 : -1
+    if (b < 0) return { ok: false, error: 'drag 的按键只接受 left / right / middle' }
+    return {
+      ok: true, cursor: cursorId,
+      plan: 'drag|' + cursorId + '|' + x1 + '|' + y1 + '|' + x2 + '|' + y2 + '|' + b,
+      summary: '从 (' + x1 + ',' + y1 + ') 拖到 (' + x2 + ',' + y2 + ') ' + button,
+    }
+  }
+  if (op === 'scroll' && parts.length === 4) {
+    const x = readCoord(parts[1])
+    const y = readCoord(parts[2])
+    const deltaRaw = Number(parts[3])
+    const delta = Number.isFinite(deltaRaw) ? Math.round(deltaRaw) : 0
+    if (x === null || y === null) return { ok: false, error: 'scroll 需要数字坐标 x y' }
+    if (delta === 0) return { ok: false, error: 'scroll 的 delta 必须是非零整数（正=向上，负=向下）' }
+    return {
+      ok: true, cursor: cursorId,
+      plan: 'scroll|' + cursorId + '|' + x + '|' + y + '|' + delta,
+      summary: '在 (' + x + ',' + y + ') ' + (delta > 0 ? '向上' : '向下') + '滚动 ' + Math.abs(delta) + ' 格',
+    }
+  }
+  return { ok: false, error: '不认识的动作或参数个数不对（支持 move x y / click x y [按键] / drag x1 y1 x2 y2 [按键] / scroll x y delta）' }
 }
 
 function readAuth() {
@@ -1118,7 +1193,7 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_screen',
-    description: '截取 DSH 虚拟桌面（隔离的虚拟桌面子会话）的当前画面，保存为 JPEG 并返回文件绝对路径与分辨率。桌面是独立的隔离子会话，看不到也不会影响用户真实电脑上的窗口。看完截图后用 vd_click / vd_move / vd_scroll / vd_drag 按同一套像素坐标操作它。**所有鼠标点击、移动、滚动和拖动都必须调用这些 vd_ 工具完成（不要用 Blender 脚本或后台代码代替鼠标操作），这样虚拟桌面里才会显示点击双圈火花、移动拖影和拖动发光轨迹动画。**',
+    description: '截取 DSH 虚拟桌面（隔离的虚拟桌面子会话）的当前画面，保存为 JPEG 并返回文件绝对路径与分辨率。桌面是独立的隔离子会话，看不到也不会影响用户真实电脑上的窗口。看完截图后用 vd_click / vd_move / vd_scroll / vd_drag 按同一套像素坐标操作它；有 1~5 号五个不同颜色的虚拟鼠标（cursor=1~5），需要多只鼠标同时各做各的事时用 vd_parallel。**所有鼠标点击、移动、滚动和拖动都必须调用这些 vd_ 工具完成（不要用 Blender 脚本或后台代码代替鼠标操作），这样虚拟桌面里才会显示每个鼠标各自的平滑移动和点击按下反馈（只动光标本体，不画背景特效或路线轨迹线）。**',
     parameters: {},
     output: vdOutput,
     async execute() {
@@ -1148,7 +1223,7 @@ export function apply(ctx) {
                 '，child_y = img_y × ' + deskH + ' / ' + imgH + '。'
               : '图与桌面同尺寸，直接用图上的像素坐标即可。') +
             '坐标系原点在桌面左上角，x 向右、y 向下，取值范围 0..' + Math.max(0, deskW - 1) + ' / 0..' + Math.max(0, deskH - 1) + '。' +
-            'vd_click / vd_move / vd_scroll / vd_drag 接收的就是这套**桌面像素**。所有鼠标操作请走这些 vd_ 工具（不要用 Blender 脚本/后台代码直接改鼠标），这样虚拟桌面上才会播放点击/拖动动画。',
+            'vd_click / vd_move / vd_scroll / vd_drag 接收的就是这套**桌面像素**。它们都有可选参数 cursor=1~5，分别代表 1 蓝、2 粉、3 紫、4 白、5 金五个独立虚拟鼠标；要让多只鼠标同时各自操作，用 vd_parallel 一次提交。所有鼠标操作请走这些 vd_ 工具（不要用 Blender 脚本/后台代码直接改鼠标），这样虚拟桌面上才会播放对应鼠标的平滑移动/点击按下反馈（只动光标，不画背景特效或路线线）。',
         }
       })
     },
@@ -1156,12 +1231,13 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_click',
-    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的一次点击：先移动光标到 x,y 再按下抬起。支持左键/右键/中键/双击。点击时虚拟桌面会显示醒目的双圈、放射火花和中心闪光动画。操作发生在隔离桌面内部，用户真实电脑的鼠标指针和前台窗口完全不受影响。',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的一次点击：先移动所选虚拟鼠标到 x,y 再按下抬起。支持左键/右键/中键/双击。点击时只会让该光标本体轻微按一下再回弹，不在背景上画圆圈、火花或闪光。可用 cursor 选择 1~5 号虚拟鼠标；需要多只鼠标同时各点各的，用 vd_parallel。操作发生在隔离桌面内部，用户真实电脑的鼠标指针和前台窗口完全不受影响。',
     parameters: {
       x: { type: 'number', description: '目标点 x（子会话桌面像素 0..width-1，width 取 vd_screen 的返回值）' },
       y: { type: 'number', description: '目标点 y（子会话桌面像素 0..height-1，height 取 vd_screen 的返回值）' },
       button: { type: 'string', description: 'left（默认）| right | middle | double（双击左键）' },
       count: { type: 'number', description: '点击次数 1~3，默认 1；双击也可以直接传 button=double' },
+      cursor: { type: 'number', description: '虚拟鼠标编号 1~5（默认 1）：1 蓝、2 粉、3 紫、4 白、5 金。每只鼠标有独立位置。' },
     },
     output: vdOutput,
     async execute(args) {
@@ -1178,13 +1254,15 @@ export function apply(ctx) {
       if (!['left', 'right', 'middle', 'double'].includes(button)) {
         return { ok: false, text: 'vd_click 的 button 只接受 left / right / middle / double。' }
       }
+      const cur = readCursorId(args.cursor)
+      if (cur.error) return { ok: false, text: cur.error }
       return serialize(async () => {
-        const out = await sendCommand('click', { x, y, button, count })
+        const out = await sendCommand('click', { x, y, button, count, cursor: cur.id })
         if (!out.ok) return { ok: false, text: automationErrorText(out) }
         const label = button === 'double' ? '双击左键' : ('button=' + button)
         return {
           ok: true,
-          text: '已在虚拟桌面里对 (' + x + ',' + y + ') 执行 ' + label + (count > 1 ? ' ×' + count : '') + '。真实电脑的鼠标没有被移动。',
+          text: '已在虚拟桌面里让 ' + cur.id + ' 号虚拟鼠标对 (' + x + ',' + y + ') 执行 ' + label + (count > 1 ? ' ×' + count : '') + '。真实电脑的鼠标没有被移动。',
         }
       })
     },
@@ -1192,10 +1270,11 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_move',
-    description: '把 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的光标移动到 x,y，不点击。用于悬停展开菜单或定位光标。光标只在那台隔离桌面里移动并显示拖影，用户真实电脑的鼠标指针不动；需要按住拖动时请用 vd_drag。',
+    description: '把 DSH 虚拟桌面（隔离的虚拟桌面子会话）里选中的虚拟鼠标平滑移动到 x,y，不点击（只有光标本体滑动，不画路线轨迹线）。用于悬停展开菜单或定位光标。cursor 可选 1~5 号（1 蓝、2 粉、3 紫、4 白、5 金）；需要多只鼠标同时移动用 vd_parallel。光标只在隔离桌面里动，用户真实电脑的鼠标指针不动；需要按住拖动时请用 vd_drag。',
     parameters: {
       x: { type: 'number', description: '目标点 x（子会话桌面像素）' },
       y: { type: 'number', description: '目标点 y（子会话桌面像素）' },
+      cursor: { type: 'number', description: '虚拟鼠标编号 1~5（默认 1）：1 蓝、2 粉、3 紫、4 白、5 金。每只鼠标有独立位置。' },
     },
     output: vdOutput,
     async execute(args) {
@@ -1204,23 +1283,26 @@ export function apply(ctx) {
       const x = readCoord(args.x)
       const y = readCoord(args.y)
       if (x === null || y === null) return { ok: false, text: 'vd_move 的 x / y 必须是数字（子会话桌面像素坐标）。' }
+      const cur = readCursorId(args.cursor)
+      if (cur.error) return { ok: false, text: cur.error }
       return serialize(async () => {
-        const out = await sendCommand('move', { x, y })
+        const out = await sendCommand('move', { x, y, cursor: cur.id })
         if (!out.ok) return { ok: false, text: automationErrorText(out) }
-        return { ok: true, text: '虚拟桌面里的光标已移到 (' + x + ',' + y + ')。真实电脑的鼠标没有被移动。' }
+        return { ok: true, text: cur.id + ' 号虚拟鼠标已平滑移到 (' + x + ',' + y + ')。真实电脑的鼠标没有被移动。' }
       })
     },
   })))
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_drag',
-    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里执行一次真实鼠标拖拽：从 (x1,y1) 按下按键，平滑移动到 (x2,y2) 后松开。用于拖滑块、拖物体、拖窗口边缘或框选。虚拟桌面里会显示醒目的高亮拖动轨迹、流动箭头、抓取光圈和松手光环；真实电脑的鼠标和窗口完全不受影响。',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里执行一次真实鼠标拖拽：从 (x1,y1) 按下按键，平滑移动到 (x2,y2) 后松开。用于拖滑块、拖物体、拖窗口边缘或框选。虚拟桌面里对应光标会按住并平滑移动，不画路线轨迹线，也不会在背景上画光圈。cursor 可选 1~5 号；需要多只鼠标同时动作时用 vd_parallel。真实电脑的鼠标和窗口完全不受影响。',
     parameters: {
       x1: { type: 'number', description: '起点 x（子会话桌面像素）' },
       y1: { type: 'number', description: '起点 y（子会话桌面像素）' },
       x2: { type: 'number', description: '终点 x（子会话桌面像素）' },
       y2: { type: 'number', description: '终点 y（子会话桌面像素）' },
       button: { type: 'string', description: '拖拽按键：left（默认）| right | middle' },
+      cursor: { type: 'number', description: '虚拟鼠标编号 1~5（默认 1）：1 蓝、2 粉、3 紫、4 白、5 金。每只鼠标有独立位置。' },
     },
     output: vdOutput,
     async execute(args) {
@@ -1237,12 +1319,14 @@ export function apply(ctx) {
       if (!['left', 'right', 'middle'].includes(button)) {
         return { ok: false, text: 'vd_drag 的 button 只接受 left / right / middle。' }
       }
+      const cur = readCursorId(args.cursor)
+      if (cur.error) return { ok: false, text: cur.error }
       return serialize(async () => {
-        const out = await sendCommand('drag', { x1, y1, x2, y2, button })
+        const out = await sendCommand('drag', { x1, y1, x2, y2, button, cursor: cur.id })
         if (!out.ok) return { ok: false, text: automationErrorText(out) }
         return {
           ok: true,
-          text: '已在虚拟桌面里从 (' + x1 + ',' + y1 + ') 拖动到 (' + x2 + ',' + y2 + ')（' + button + ' 键）。真实电脑的鼠标没有被移动。',
+          text: '已在虚拟桌面里让 ' + cur.id + ' 号虚拟鼠标从 (' + x1 + ',' + y1 + ') 拖动到 (' + x2 + ',' + y2 + ')（' + button + ' 键）。真实电脑的鼠标没有被移动。',
         }
       })
     },
@@ -1250,11 +1334,12 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_scroll',
-    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里滚动滚轮：光标先移到 x,y，再按 delta 格数滚动（正数向上、负数向下）。滚动时会显示青蓝色滚动箭头动画。只滚动隔离桌面里的内容，不影响用户真实电脑。',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里滚动滚轮：所选虚拟鼠标先移到 x,y，再按 delta 格数滚动（正数向上、负数向下）。滚动时只把光标平滑移到该位置，不画滚动箭头或其他背景动画。cursor 可选 1~5 号；需要多只鼠标同时操作时用 vd_parallel。只滚动隔离桌面里的内容，不影响用户真实电脑。',
     parameters: {
       x: { type: 'number', description: '滚轮位置 x（子会话桌面像素）' },
       y: { type: 'number', description: '滚轮位置 y（子会话桌面像素）' },
       delta: { type: 'number', description: '滚轮格数：正数向上滚，负数向下滚（-3 = 向下 3 格）' },
+      cursor: { type: 'number', description: '虚拟鼠标编号 1~5（默认 1）：1 蓝、2 粉、3 紫、4 白、5 金。每只鼠标有独立位置。' },
     },
     output: vdOutput,
     async execute(args) {
@@ -1265,10 +1350,61 @@ export function apply(ctx) {
       const delta = Number(args.delta)
       if (x === null || y === null) return { ok: false, text: 'vd_scroll 的 x / y 必须是数字（子会话桌面像素坐标）。' }
       if (!Number.isFinite(delta) || Math.round(delta) === 0) return { ok: false, text: 'vd_scroll 的 delta 必须是非零数字（正=向上，负=向下，单位=滚轮格）。' }
+      const cur = readCursorId(args.cursor)
+      if (cur.error) return { ok: false, text: cur.error }
       return serialize(async () => {
-        const out = await sendCommand('scroll', { x, y, delta: Math.round(delta) })
+        const out = await sendCommand('scroll', { x, y, delta: Math.round(delta), cursor: cur.id })
         if (!out.ok) return { ok: false, text: automationErrorText(out) }
-        return { ok: true, text: '已在虚拟桌面 (' + x + ',' + y + ') 向' + (delta > 0 ? '上' : '下') + '滚动 ' + Math.abs(Math.round(delta)) + ' 格。' }
+        return { ok: true, text: '已在虚拟桌面 (' + x + ',' + y + ') 让 ' + cur.id + ' 号鼠标向' + (delta > 0 ? '上' : '下') + '滚动 ' + Math.abs(Math.round(delta)) + ' 格。' }
+      })
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_parallel',
+    description: '让最多 5 个虚拟鼠标并行执行各自的动作（每个 mouseN 字段对应一只固定颜色/编号的鼠标：mouse1 蓝、mouse2 粉、mouse3 紫、mouse4 白、mouse5 金）。每个字段填一条动作串：move x y；click x y [left|right|middle|double]；drag x1 y1 x2 y2 [left|right|middle]；scroll x y delta。例：mouse1="click 400 300"，mouse2="drag 800 200 1200 600"，mouse3="scroll 1500 700 -3"。移动/点击/滚动会同时开始、同屏并行显示各自光标；系统只有一个真实输入队列，所以多个 drag 会按 mouse1→mouse5 依次执行（视觉也依次）。同一只鼠标要连续做多步时请分多次调用。操作全部发生在隔离虚拟桌面内，不影响真实电脑。',
+    parameters: {
+      mouse1: { type: 'string', description: '1 号蓝色鼠标的动作，例如 "move 300 200" / "click 400 300" / "drag 100 100 400 400" / "scroll 800 600 -3"' },
+      mouse2: { type: 'string', description: '2 号粉色鼠标的动作（同 mouse1 格式），留空表示这只鼠标不参与' },
+      mouse3: { type: 'string', description: '3 号紫色鼠标的动作（同 mouse1 格式），留空表示这只鼠标不参与' },
+      mouse4: { type: 'string', description: '4 号白色鼠标的动作（同 mouse1 格式），留空表示这只鼠标不参与' },
+      mouse5: { type: 'string', description: '5 号金色鼠标的动作（同 mouse1 格式），留空表示这只鼠标不参与' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const parsed = []
+      for (let i = 1; i <= 5; i += 1) {
+        const raw = args['mouse' + i]
+        if (raw === undefined || raw === null || String(raw).trim() === '') continue
+        const act = parseMouseAction(raw, i)
+        if (!act.ok) {
+          return {
+            ok: false,
+            text: 'vd_parallel 的 mouse' + i + ' 格式不对：' + act.error +
+              '。可用格式：move x y / click x y [left|right|middle|double] / drag x1 y1 x2 y2 [left|right|middle] / scroll x y delta。',
+          }
+        }
+        parsed.push(act)
+      }
+      if (parsed.length === 0) {
+        return { ok: false, text: 'vd_parallel 至少要在 mouse1~mouse5 中填写一条动作。' }
+      }
+      if (parsed.length === 1) {
+        return { ok: false, text: 'vd_parallel 是为多鼠标并行设计的；只有一只鼠标时请直接调用 vd_move / vd_click / vd_drag / vd_scroll（并传 cursor）。' }
+      }
+      const plan = parsed.map((a) => a.plan).join('\n')
+      const dragCount = parsed.filter((a) => a.plan.startsWith('drag|')).length
+      return serialize(async () => {
+        const out = await sendCommand('parallel', { plan })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        const summary = parsed.map((a) => a.cursor + ' 号鼠标' + a.summary).join('；')
+        return {
+          ok: true,
+          text: '已让 ' + parsed.length + ' 个虚拟鼠标并行执行：' + summary + '。' +
+            (dragCount > 1 ? '（多个拖动按鼠标编号顺序依次执行）' : '') + '真实电脑的鼠标没有被移动。',
+        }
       })
     },
   })))

@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f79-anim";
+    const string GuestKeyBuildTag = "f80-multi";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -4595,6 +4595,22 @@ static class P
     //   坐标：工具发「子会话像素」，宿主换算成 0~65535 归一化绝对值再下发。
     // ==================================================================
 
+    // f80：[vd_parallel] plan 行解析后的单条动作
+    class ParallelAct
+    {
+        public string Kind;
+        public int Slot, X, Y, X2, Y2, Button, Delta, Count;
+    }
+
+    /// <summary>f80：从命令 JSON 取 1~5 号虚拟鼠标编号，转成 0..4 内部索引。</summary>
+    static int ReadCursorSlot(string text)
+    {
+        int c = GetInt(text, "cursor", 1);
+        if (c < 1) c = 1;
+        if (c > CursorAnim.CursorCount) c = CursorAnim.CursorCount;
+        return c - 1;
+    }
+
     /// <summary>
     /// 消费一条自动化命令。**UI 线程预算**：一轮最多碰一次管道（Connect 250ms 上限），
     /// 绝不 Sleep、绝不阻塞消息泵；无命令时只有一次 File.Exists。
@@ -4646,16 +4662,19 @@ static class P
             }
 
             case "move":
-                batches.Add(new string[] { "M " + AbsCoord(GetInt(text, "x", 0), rw) + " " + AbsCoord(GetInt(text, "y", 0), rh) });
-                // f54/视觉：只加一条动画通知（不动 batches 字节）。坐标必须是**原始像素**，
-                // AbsCoord 的结果是 0~65535 归一化值，拿来画会跑到左上角一小块。
-                CursorAnim.Move(GetInt(text, "x", 0), GetInt(text, "y", 0));
+            {
+                int mx = GetInt(text, "x", 0), my = GetInt(text, "y", 0);
+                batches.Add(new string[] { "M " + AbsCoord(mx, rw) + " " + AbsCoord(my, rh) });
+                // f80：cursor=1..5 选择哪一只虚拟鼠标（默认 1 号蓝鼠标）；只动本体，不画路线。
+                CursorAnim.Move(ReadCursorSlot(text), mx, my);
                 break;
+            }
 
             case "click":
             {
-                int nx = AbsCoord(GetInt(text, "x", 0), rw);
-                int ny = AbsCoord(GetInt(text, "y", 0), rh);
+                int cxCmd = GetInt(text, "x", 0), cyCmd = GetInt(text, "y", 0);
+                int nx = AbsCoord(cxCmd, rw);
+                int ny = AbsCoord(cyCmd, rh);
                 string button = GetStr(text, "button", "left").ToLowerInvariant();
                 int b = button == "right" ? 1 : button == "middle" ? 2 : 0;
                 int count = GetInt(text, "count", 1);
@@ -4665,25 +4684,24 @@ static class P
                 // 每次点击一批：Windows 的双击判定有时间窗口，一轮一批（间隔 ~200ms）
                 // 天然落在窗口内，比同一批里 0 间隔连发两条 MC 可靠得多。
                 for (int i = 0; i < count; i++) batches.Add(new string[] { "MC " + nx + " " + ny + " " + b });
-                // f54/视觉：点击点用**原始像素** (x,y)（不是归一化后的 nx/ny）；多击画多个独立涟漪
-                CursorAnim.Click(GetInt(text, "x", 0), GetInt(text, "y", 0), b, count);
+                // f80：点击涟漪跟随该鼠标的识别色
+                CursorAnim.Click(ReadCursorSlot(text), cxCmd, cyCmd, b, count);
                 break;
             }
 
             case "scroll":
             {
+                int sx = GetInt(text, "x", 0), sy = GetInt(text, "y", 0);
                 int d = GetInt(text, "delta", 0);
                 if (d == 0) d = 1;
-                batches.Add(new string[] { "W " + AbsCoord(GetInt(text, "x", 0), rw) + " " + AbsCoord(GetInt(text, "y", 0), rh) + " " + d });
-                // f54/视觉：滚动箭头（原始像素坐标；delta>0 向上）
-                CursorAnim.Scroll(GetInt(text, "x", 0), GetInt(text, "y", 0), d);
+                batches.Add(new string[] { "W " + AbsCoord(sx, rw) + " " + AbsCoord(sy, rh) + " " + d });
+                CursorAnim.Scroll(ReadCursorSlot(text), sx, sy, d);
                 break;
             }
 
             case "drag":
             {
-                // f79：vd_drag —— guestkey 的 DRAG 一次性完成 MD + 渐进 M + MU，
-                // 宿主同时播放拖动轨迹/流动箭头/抓取圈/松手环，观感与真实拖动同步。
+                // f80：真实拖动仍走 guestkey DRAG；视觉只做光标按住平滑移动 + 终点小光圈，不画轨迹线。
                 int x1 = GetInt(text, "x1", 0), y1 = GetInt(text, "y1", 0);
                 int x2 = GetInt(text, "x2", 0), y2 = GetInt(text, "y2", 0);
                 string button = GetStr(text, "button", "left").ToLowerInvariant();
@@ -4694,7 +4712,118 @@ static class P
                     "DRAG " + AbsCoord(x1, rw) + " " + AbsCoord(y1, rh) + " " +
                     AbsCoord(x2, rw) + " " + AbsCoord(y2, rh) + " " + b + " " + steps + " " + delay
                 });
-                CursorAnim.Drag(x1, y1, x2, y2, b, steps * delay);
+                CursorAnim.Drag(ReadCursorSlot(text), x1, y1, x2, y2, b, steps * delay, 0);
+                break;
+            }
+
+            case "parallel":
+            {
+                // f80：多鼠标并行。plan 每行一条动作：
+                //   move|1|x|y
+                //   click|2|x|y|button(0/1/2)|count(1~3)
+                //   scroll|3|x|y|delta
+                //   drag|4|x1|y1|x2|y2|button(0/1/2)
+                // 移动/点击/滚动同轮开始（一次管道写入，guestkey 毫秒级连发）；
+                // Windows 子会话只有一个系统输入队列，多个 drag 只能排队，因此
+                // guestkey 按行顺序依次执行 drag，宿主视觉也按相同 440ms 间隔启动。
+                string plan = GetJsonStr(text, "plan");
+                if (plan.Length == 0) { err = "empty-plan"; break; }
+                string[] lines = plan.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                var acts = new System.Collections.Generic.List<ParallelAct>();
+                var nonDragLines = new System.Collections.Generic.List<string>();
+                var dragActs = new System.Collections.Generic.List<ParallelAct>();
+                var usedSlots = new bool[CursorAnim.CursorCount];
+                for (int li = 0; li < lines.Length; li++)
+                {
+                    string raw = lines[li].Trim();
+                    if (raw.Length == 0) continue;
+                    string[] f = raw.Split('|');
+                    if (f.Length < 3) { err = "bad-action"; break; }
+                    string kind = f[0].Trim().ToLowerInvariant();
+                    int slot1;
+                    if (!int.TryParse(f[1], out slot1) || slot1 < 1 || slot1 > CursorAnim.CursorCount)
+                    { err = "bad-cursor"; break; }
+                    int pslot = slot1 - 1;
+                    if (usedSlots[pslot]) { err = "duplicate-cursor:" + slot1; break; }
+                    usedSlots[pslot] = true;
+                    ParallelAct a = new ParallelAct();
+                    a.Kind = kind;
+                    a.Slot = pslot;
+                    if (kind == "move")
+                    {
+                        if (f.Length < 4 || !int.TryParse(f[2], out a.X) || !int.TryParse(f[3], out a.Y))
+                        { err = "bad-action-move"; break; }
+                        acts.Add(a);
+                        nonDragLines.Add("M " + AbsCoord(a.X, rw) + " " + AbsCoord(a.Y, rh));
+                    }
+                    else if (kind == "click")
+                    {
+                        int b = 0, count = 1;
+                        if (f.Length < 5 || !int.TryParse(f[2], out a.X) || !int.TryParse(f[3], out a.Y) ||
+                            !int.TryParse(f[4], out b))
+                        { err = "bad-action-click"; break; }
+                        if (f.Length >= 6) int.TryParse(f[5], out count);
+                        if (b < 0 || b > 2) b = 0;
+                        if (count < 1) count = 1;
+                        if (count > 3) count = 3;
+                        a.Button = b;
+                        a.Count = count;
+                        acts.Add(a);
+                        int nx2 = AbsCoord(a.X, rw), ny2 = AbsCoord(a.Y, rh);
+                        for (int ci = 0; ci < count; ci++) nonDragLines.Add("MC " + nx2 + " " + ny2 + " " + b);
+                    }
+                    else if (kind == "scroll")
+                    {
+                        if (f.Length < 5 || !int.TryParse(f[2], out a.X) || !int.TryParse(f[3], out a.Y) ||
+                            !int.TryParse(f[4], out a.Delta))
+                        { err = "bad-action-scroll"; break; }
+                        if (a.Delta == 0) a.Delta = 1;
+                        acts.Add(a);
+                        nonDragLines.Add("W " + AbsCoord(a.X, rw) + " " + AbsCoord(a.Y, rh) + " " + a.Delta);
+                    }
+                    else if (kind == "drag")
+                    {
+                        int b = 0;
+                        if (f.Length < 7 || !int.TryParse(f[2], out a.X) || !int.TryParse(f[3], out a.Y) ||
+                            !int.TryParse(f[4], out a.X2) || !int.TryParse(f[5], out a.Y2) ||
+                            !int.TryParse(f[6], out b))
+                        { err = "bad-action-drag"; break; }
+                        if (b < 0 || b > 2) b = 0;
+                        a.Button = b;
+                        acts.Add(a);
+                        dragActs.Add(a);
+                    }
+                    else { err = "bad-action:" + kind; break; }
+                    if (acts.Count > 16) { err = "too-many-actions"; break; }
+                }
+                if (err.Length != 0) break;
+                if (acts.Count == 0) { err = "empty-plan"; break; }
+
+                const int pSteps = 22;
+                const int pDelay = 20;
+                const int dragMs = pSteps * pDelay;
+                CursorAnim.BeginBatch();
+                try
+                {
+                    for (int ai = 0; ai < acts.Count; ai++)
+                    {
+                        ParallelAct a = acts[ai];
+                        if (a.Kind == "move") CursorAnim.Move(a.Slot, a.X, a.Y);
+                        else if (a.Kind == "click") CursorAnim.Click(a.Slot, a.X, a.Y, a.Button, a.Count);
+                        else if (a.Kind == "scroll") CursorAnim.Scroll(a.Slot, a.X, a.Y, a.Delta);
+                    }
+                    int dragDelay = 0;
+                    for (int di = 0; di < dragActs.Count; di++)
+                    {
+                        ParallelAct d = dragActs[di];
+                        CursorAnim.Drag(d.Slot, d.X, d.Y, d.X2, d.Y2, d.Button, dragMs, dragDelay);
+                        dragDelay += dragMs;
+                        nonDragLines.Add("DRAG " + AbsCoord(d.X, rw) + " " + AbsCoord(d.Y, rh) + " " +
+                            AbsCoord(d.X2, rw) + " " + AbsCoord(d.Y2, rh) + " " + d.Button + " " + pSteps + " " + pDelay);
+                    }
+                }
+                finally { CursorAnim.EndBatch(); }
+                batches.Add(nonDragLines.ToArray());
                 break;
             }
 
@@ -6373,133 +6502,118 @@ static class P
         catch { }
     }
 
-    // ------------------------------------------------------------------
-    // f54：光标动画状态机（只做视觉，不参与注入）
-    //   · 队列上限 32（超出丢最旧）——AI 连发大量命令也打不满 UI 线程
-    //   · System.Windows.Forms.Timer 16ms 只在有动画时 Start，播完（含淡出）即 Stop
-    //   · move  ~140ms easeOutCubic 插值；click 双圈涟漪 ~420ms；scroll ↑/↓ ~360ms
+// ------------------------------------------------------------------
+    // f80：5 个独立虚拟鼠标（并行多光标）+ 克制版动画（f80 二修）
+    //   · 每个鼠标独立位置/移动/拖拽状态（1 蓝 2 粉 3 紫 4 白 5 金）
+    //   · 只画光标本体：平滑移动到目标点 + 点击时轻微按下缩放；
+    //     不画任何背景特效（无光环、无双圈、无火花、无滚动箭头、无轨迹线）
+    //   · 每个 cursor 有独立 LastEventTick；空闲后各自淡出，全部空闲才停表藏层
+    //   · 多光标由 ProcessAutomationCmd("parallel") 调度，这里只做视觉状态机
     // ------------------------------------------------------------------
     static class CursorAnim
     {
-        // f56：虚拟光标换成用户提供的实心三角箭头 .cur（32/48/64 三尺寸、热点 (1,1)）。
-        // 只改这一行即可换色；5 个文件都随包发布（tools\assets\cursors\）。
-        const string CursorAsset = "blue.cur";
+        public const int CursorCount = 5;
+        // 素材顺序即 cursor 编号：1=blue 2=pink 3=purple 4=white 5=gold
+        static readonly string[] CursorAssets = { "blue.cur", "pink.cur", "purple.cur", "white.cur", "gold.cur" };
+        static readonly string[] CursorNames = { "blue", "pink", "purple", "white", "gold" };
         const int CursorHotspot = 1;                  // .cur 头里三帧热点均为 (1,1)，按 32px 档计
-        // f57：用户反馈「虚拟光标太大」。f56 按 uiScale（已被夹在 0.6~1.5）选帧，永远选
-        // 32px 档并以 32px 绘制；但大窗 640×360 显示 1920×1080 桌面时实际缩放只有
-        // ≈0.333，32px 箭头盖住的桌面内容相当于 96px，视觉上大 3 倍。
-        // 现在显示尺寸跟着「窗口/桌面真实缩放」走：target = clamp(round(32*realScale), 10, 48)。
-        // 即「光标在虚拟屏幕里盖住的桌面像素数」在三种形态下基本一致（1:1 时恰好 32 个），
-        // 而不是永远画 32 个屏幕像素——后者在缩小后的画面里会显得大 3~6 倍，影响观感。
-        //   · 大窗 640×360 / 1920×1080 → realScale 0.333 → 11px
-        //   · mini 320×180          → realScale 0.167 → 5.3 → 夹到 10px（保底可见）
-        //   · 1:1 全屏              → realScale 1.0    → 32px（与系统箭头一致）
-        // f59/追加需求1：mini 保底 8 → 10 —— 8px 在 320×180 的小窗里偏小、不易看清，
-        // 10px 保证看得见又不过大；大窗(11)/1:1(32) 是纯比例值，不受下限影响，三态
-        // 仍是三个不同尺寸（10 / 11 / 32），不是「一直都是一个大小」。
-        // 源帧仍按 32/48/64 取「≥ target 的最小档」，由 DrawIconEx 降采样到 target：
-        // 缩小用大帧，边缘不发虚；放大不超 48px（不出现「巨型箭头」）。
-        // 64 档当前不会被选中（target 上限 48、48 档恰好 1:1 最清晰）——保留作素材，无害。
         const float CursorBaseSize = 32f;             // 与 .cur 32px 档一致的基准
-        const int CursorMinPx = 12;                   // f79：mini 下限 10→12，配合光晕更醒目
+        const int CursorMinPx = 12;                   // mini 框下也要看得见
         const int CursorMaxPx = 48;                   // 上限：等于 48px 档，绝不放到 64
         static readonly int[] CursorSizes = { 32, 48, 64 };
-        static readonly IntPtr[] cursorIcons = new IntPtr[3];
-        static readonly bool[] cursorTried = new bool[3];
+        static readonly IntPtr[][] cursorIcons = new IntPtr[CursorCount][];
+        static readonly bool[][] cursorTried = new bool[CursorCount][];
         static bool cursorExitHooked;
 
-        const int MaxItems = 32;
-        const int MoveMs = 220;          // f79：140→220ms，移动更容易看清（带拖影）
-        const int RippleMs = 560;        // f79：420→560ms，双圈 + 火花 + 闪光
-        const int ScrollMs = 420;
-        const int DownMs = 160;      // click 按下相位：箭头轻下沉 / 回弹
-        const int DragFadeMs = 480;      // 拖动结束后轨迹/终点环的余像时长
-        const int TrailMs = 340;         // 光标拖影寿命
-        const int TrailMax = 12;
-        const int HoldMs = 800;      // 最后一个事件结束后的保持时长
-        const int FadeMs = 260;      // 之后的淡出时长（淡完 Hide + 停表）
-        const int TickMs = 16;       // ≈60fps
+        const int MoveMs = 220;          // 平滑移动时长（只动光标本体，不拖线）
+        const int DownMs = 150;          // 点击/按住时箭头轻微缩小的回弹时长（纯光标自身）
+        const int ClickGapMs = 160;      // 连击之间的按下间隔
+        const int MaxPresses = 8;        // 一次点击最多记录 8 次按下脉冲
+        const int HoldMs = 800;          // 该光标最后一个事件结束后的保持时长
+        const int FadeMs = 260;          // 之后的淡出时长（淡完 Hide + 停表）
+        const int TickMs = 16;           // ≈60fps
 
-        public class Ripple { public float X, Y; public int T0; public int Button; }
-        public class ScrollFx { public float X, Y; public int T0; public int Dir; }
+        class SlotState
+        {
+            public bool HasPos;
+            public float X, Y;
+            public bool Moving;
+            public float MoveFromX, MoveFromY, MoveToX, MoveToY;
+            public int MoveT0;
+            public bool Dragging;
+            public float DragFromX, DragFromY, DragToX, DragToY;
+            public int DragT0, DragDur, DragButton, DragEndAt;
+            public int PressT0;
+            public int PressCount;
+            public int LastEventTick;
+        }
 
-        static readonly System.Collections.Generic.List<Ripple> ripples = new System.Collections.Generic.List<Ripple>();
-        static readonly System.Collections.Generic.List<ScrollFx> scrolls = new System.Collections.Generic.List<ScrollFx>();
+        static readonly SlotState[] slots = CreateSlots();
         static System.Windows.Forms.Timer clock;
         static bool clockOn;
-
-        // 光标位置一律存「子会话桌面像素」（= vd_* 的原始 x/y 域），绘制时才换算到层坐标：
-        // 窗口缩放/比例变化时位置自动重映射，绝不残留旧比例的坐标。
-        static bool hasPos;
-        static float cx, cy;
-        static bool moving;
-        static float moveFromX, moveFromY, moveToX, moveToY;
-        static int moveT0;
-        static int lastEventTick;
+        static bool suspendPaint;
         static int lastErrTick;
 
-        // f79：拖动状态（真实输入由 guestkey 的 DRAG 渐进注入；宿主只负责视觉轨迹）
-        static bool dragging;
-        static float dragFromX, dragFromY, dragToX, dragToY;
-        static int dragT0, dragDur, dragButton, dragEndAt;
+        static CursorAnim()
+        {
+            for (int i = 0; i < CursorCount; i++)
+            {
+                cursorIcons[i] = new IntPtr[3];
+                cursorTried[i] = new bool[3];
+            }
+        }
 
-        // f79：光标拖影（环状移位数组，最多 12 个采样点，零动态分配）
-        static readonly float[] trailX = new float[TrailMax];
-        static readonly float[] trailY = new float[TrailMax];
-        static readonly int[] trailT = new int[TrailMax];
-        static int trailN;
-        static int lastTrailTick;
+        static SlotState[] CreateSlots()
+        {
+            var a = new SlotState[CursorCount];
+            for (int i = 0; i < CursorCount; i++) a[i] = new SlotState();
+            return a;
+        }
 
-        // ---- 复用 GDI+ 资源（每帧零位图/零 GDI 句柄/零 DC 分配；Draw 每帧仅一个小小的委托闭包）----
+        static SlotState Slot(int slot)
+        {
+            if (slot < 0) slot = 0;
+            if (slot >= CursorCount) slot = CursorCount - 1;
+            return slots[slot];
+        }
+
+        static Color SlotAccent(int slot, int alpha)
+        {
+            switch (slot)
+            {
+                case 1: return Color.FromArgb(alpha, 255, 124, 184);   // 2 粉
+                case 2: return Color.FromArgb(alpha, 176, 134, 255);   // 3 紫
+                case 3: return Color.FromArgb(alpha, 236, 246, 255);   // 4 白（冰白）
+                case 4: return Color.FromArgb(alpha, 255, 196, 96);    // 5 金（暖金，暗底可辨）
+                default: return Color.FromArgb(alpha, 76, 166, 255);   // 1 蓝
+            }
+        }
+
+        // ---- 复用 GDI+ 资源（每帧零位图/零 GDI 句柄/零 DC 分配）----
         static readonly SolidBrush arrowFill = new SolidBrush(Color.White);
         static readonly SolidBrush arrowShadow = new SolidBrush(Color.Black);
         static readonly Pen arrowEdge = new Pen(Color.Black, 1.2f);
-        static readonly Pen ringPen = new Pen(Color.White, 2f);
-        static readonly Pen glowPen = new Pen(Color.White, 7f);
-        static readonly Pen sparkPen = new Pen(Color.White, 1.8f);
-        static readonly Pen trailPen = new Pen(Color.White, 3f);
-        static readonly Pen dragGlowPen = new Pen(Color.White, 9f);
-        static readonly Pen dragCorePen = new Pen(Color.White, 2.8f);
-        static readonly Pen dragThinPen = new Pen(Color.White, 1.2f);
-        static readonly Pen dragChevPen = new Pen(Color.White, 2f);
-        static readonly SolidBrush fxFill = new SolidBrush(Color.White);
-        static readonly SolidBrush dragDotBrush = new SolidBrush(Color.White);
-        static readonly Pen scrollPen = new Pen(Color.White, 2f);
         static readonly PointF[] arrowPts = new PointF[7];
         static readonly PointF[] arrowShadowPts = new PointF[7];
-        static readonly PointF[] chevPts = new PointF[3];
-        static readonly PointF[] sparkPts = new PointF[2];
         // 经典箭头 7 点（尖端 (0,0)），基准高 19.5
         static readonly float[] ArrowX = { 0f, 0f, 4.2f, 7.0f, 9.6f, 6.9f, 11.8f };
         static readonly float[] ArrowY = { 0f, 16.5f, 12.8f, 19.5f, 18.4f, 11.8f, 11.8f };
 
-        // ============ 对外入口（ProcessAutomationCmd 三处视觉通知） ============
+        // ============ 对外入口（ProcessAutomationCmd 视觉通知） ============
 
-        /// <summary>视觉通知：移动光标到子会话像素 (x, y)。只改动画状态，绝不同步阻塞。</summary>
-        public static void Move(int x, int y)
+        /// <summary>批量开始：多个鼠标的动作先统一改状态，最后只画一帧，避免五次清屏闪烁。</summary>
+        public static void BeginBatch()
         {
+            suspendPaint = true;
+        }
+
+        /// <summary>批量结束：统一显示光标层、启动时钟并绘制一帧。</summary>
+        public static void EndBatch()
+        {
+            suspendPaint = false;
             try
             {
                 int now = Environment.TickCount;
-                EnsureCursorLayer();
-                if (cursor == null || cursor.IsDisposed) return;
-                AdvanceMove(now);
-                if (!hasPos)
-                {
-                    // 首次：直接落位（没有「上一位置」可插值）
-                    cx = x; cy = y; hasPos = true; moving = false;
-                }
-                else
-                {
-                    // 从「当前插值位置」起步：连发 move 是平滑滑过去，不是跳
-                    moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
-                    moveT0 = now;
-                    moving = (moveFromX != moveToX || moveFromY != moveToY);
-                    if (moving) AddTrail(cx, cy, now);
-                    else { cx = moveToX; cy = moveToY; }
-                }
-                lastEventTick = now;
-                Trim();
                 if (!EnsureVisible()) return;
                 StartClock();
                 Draw(now);
@@ -6507,95 +6621,103 @@ static class P
             catch (Exception e) { LogErr(e); }
         }
 
-        /// <summary>视觉通知：在子会话像素 (x, y) 画点击特效（双圈 + 闪光 + 火花）。</summary>
-        public static void Click(int x, int y, int button, int count)
+        /// <summary>视觉通知：移动指定编号光标到子会话像素 (x, y)。slot 0..4。</summary>
+        public static void Move(int slot, int x, int y)
         {
             try
             {
                 int now = Environment.TickCount;
                 EnsureCursorLayer();
                 if (cursor == null || cursor.IsDisposed) return;
-                AdvanceMove(now);
-                if (!hasPos) { cx = x; cy = y; hasPos = true; moving = false; }
-                else if (Math.Abs(cx - x) > 0.5f || Math.Abs(cy - y) > 0.5f)
-                {
-                    AddTrail(cx, cy, now);
-                    moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
-                    moveT0 = now; moving = true;
-                }
+                SlotState st = Slot(slot);
+                AdvanceSlot(st, now);
+                MoveTo(st, x, y, now);
+                st.LastEventTick = now;
+                FinishPaint(now);
+            }
+            catch (Exception e) { LogErr(e); }
+        }
+
+        static void MoveTo(SlotState st, int x, int y, int now)
+        {
+            if (!st.HasPos)
+            {
+                // 首次：直接落位（没有「上一位置」可插值）
+                st.X = x; st.Y = y; st.HasPos = true; st.Moving = false;
+                return;
+            }
+            if (st.X == x && st.Y == y) return;
+            // 从「当前插值位置」起步：连发 move 是平滑滑过去，不是跳
+            st.Dragging = false; st.DragEndAt = 0;
+            st.MoveFromX = st.X; st.MoveFromY = st.Y; st.MoveToX = x; st.MoveToY = y;
+            st.MoveT0 = now;
+            st.Moving = true;
+        }
+
+        /// <summary>视觉通知：在子会话像素 (x, y) 点击（只让光标自身轻微按一下，背景无特效）。</summary>
+        public static void Click(int slot, int x, int y, int button, int count)
+        {
+            try
+            {
+                int now = Environment.TickCount;
+                EnsureCursorLayer();
+                if (cursor == null || cursor.IsDisposed) return;
+                SlotState st = Slot(slot);
+                AdvanceSlot(st, now);
+                MoveTo(st, x, y, now);
                 int n = count < 1 ? 1 : (count > 3 ? 3 : count);
-                for (int i = 0; i < n; i++)
-                {
-                    Trim();
-                    Ripple r = new Ripple();
-                    r.X = x; r.Y = y;
-                    r.T0 = now + i * 160;      // 与真实多击的 ~200ms 轮询间隔同量级
-                    r.Button = button;
-                    ripples.Add(r);
-                }
-                lastEventTick = now + (n - 1) * 160 + 120;
-                if (!EnsureVisible()) return;
-                StartClock();
-                Draw(now);
+                if (n > MaxPresses) n = MaxPresses;
+                st.PressT0 = now;
+                st.PressCount = n;
+                st.LastEventTick = now + (n - 1) * ClickGapMs + 130;
+                FinishPaint(now);
             }
             catch (Exception e) { LogErr(e); }
         }
 
-        /// <summary>视觉通知：从 (x1,y1) 拖到 (x2,y2)（真实输入由 guestkey DRAG 渐进注入）。</summary>
-        public static void Drag(int x1, int y1, int x2, int y2, int button, int duration)
+        /// <summary>视觉通知：从 (x1,y1) 拖到 (x2,y2)（真实输入由 guestkey DRAG 渐进注入）。
+        /// startDelayMs 用于多鼠标并行时让后续拖拽与真实系统输入顺序对齐；无轨迹线、无光圈。</summary>
+        public static void Drag(int slot, int x1, int y1, int x2, int y2, int button, int duration, int startDelayMs)
         {
             try
             {
                 int now = Environment.TickCount;
                 EnsureCursorLayer();
                 if (cursor == null || cursor.IsDisposed) return;
-                AdvanceMove(now);
+                SlotState st = Slot(slot);
+                AdvanceSlot(st, now);
                 if (duration < 240) duration = 240;
-                if (duration > 1200) duration = 1200;
-                // 拖拽起点直接落位（与 guestkey 的 MD 操作一致），并重置拖影避免跨屏拉出假线
-                cx = x1; cy = y1; hasPos = true; moving = false;
-                dragFromX = x1; dragFromY = y1;
-                dragToX = x2; dragToY = y2;
-                dragT0 = now; dragDur = duration;
-                dragButton = button;
-                dragEndAt = 0;
-                dragging = true;
-                trailN = 0;
-                AddTrail(x1, y1, now);
-                lastEventTick = now;
-                Trim();
-                if (!EnsureVisible()) return;
-                StartClock();
-                Draw(now);
+                if (duration > 2400) duration = 2400;
+                if (startDelayMs < 0) startDelayMs = 0;
+                // 拖拽起点直接落位（与 guestkey 的 MD 操作一致）；先清掉之前的移动/点击状态
+                st.X = x1; st.Y = y1; st.HasPos = true; st.Moving = false;
+                st.PressCount = 0; st.PressT0 = 0;
+                st.DragFromX = x1; st.DragFromY = y1;
+                st.DragToX = x2; st.DragToY = y2;
+                st.DragT0 = now + startDelayMs;
+                st.DragDur = duration;
+                st.DragButton = button;
+                st.DragEndAt = 0;
+                st.Dragging = true;
+                st.LastEventTick = st.DragT0 + duration;
+                FinishPaint(now);
             }
             catch (Exception e) { LogErr(e); }
         }
 
-        /// <summary>视觉通知：在子会话像素 (x, y) 画滚动箭头（delta>0 向上）。</summary>
-        public static void Scroll(int x, int y, int delta)
+        /// <summary>视觉通知：滚动到子会话像素 (x, y)（只把光标平滑移过去，不画滚动箭头）。</summary>
+        public static void Scroll(int slot, int x, int y, int delta)
         {
             try
             {
                 int now = Environment.TickCount;
                 EnsureCursorLayer();
                 if (cursor == null || cursor.IsDisposed) return;
-                AdvanceMove(now);
-                if (!hasPos) { cx = x; cy = y; hasPos = true; moving = false; }
-                else if (Math.Abs(cx - x) > 0.5f || Math.Abs(cy - y) > 0.5f)
-                {
-                    AddTrail(cx, cy, now);
-                    moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
-                    moveT0 = now; moving = true;
-                }
-                Trim();
-                ScrollFx s = new ScrollFx();
-                s.X = x; s.Y = y; s.T0 = now;
-                s.Dir = delta >= 0 ? 1 : -1;   // delta>0 = 向上滚
-                scrolls.Add(s);
-                lastEventTick = now;
-                if (!EnsureVisible()) return;
-                StartClock();
-                Draw(now);
+                SlotState st = Slot(slot);
+                AdvanceSlot(st, now);
+                MoveTo(st, x, y, now);
+                st.LastEventTick = now;
+                FinishPaint(now);
             }
             catch (Exception e) { LogErr(e); }
         }
@@ -6605,80 +6727,38 @@ static class P
         {
             try
             {
-                ripples.Clear();
-                scrolls.Clear();
-                moving = false;
-                dragging = false;
-                dragT0 = 0; dragEndAt = 0;
-                trailN = 0;
-                lastEventTick = 0;
+                for (int i = 0; i < CursorCount; i++)
+                {
+                    SlotState st = slots[i];
+                    st.Moving = false;
+                    st.Dragging = false;
+                    st.DragT0 = 0; st.DragEndAt = 0;
+                    st.PressCount = 0; st.PressT0 = 0;
+                    st.LastEventTick = 0;
+                }
                 StopClock();
                 if (cursor != null && !cursor.IsDisposed && cursor.Visible) cursor.Hide();
             }
             catch { }
         }
 
-        /// <summary>模式切换：清空 + 丢掉位置记忆（旧坐标不许残留）。</summary>
+        /// <summary>模式切换：清空 + 丢掉全部光标的位置记忆（旧坐标不许残留）。</summary>
         public static void Reset()
         {
             Clear();
-            hasPos = false;
-            cx = 0f; cy = 0f;
-            moveFromX = 0f; moveFromY = 0f; moveToX = 0f; moveToY = 0f;
-            moveT0 = 0;
-            dragFromX = 0f; dragFromY = 0f; dragToX = 0f; dragToY = 0f;
-            dragDur = 0; dragButton = 0;
-            trailN = 0;
-        }
-
-        // ============ 内部：队列 / 定时器 / 绘制 ============
-
-        static void Trim()
-        {
-            // 队列上限 32：超出丢最旧（先丢老涟漪，再丢老滚动）
-            while (ripples.Count + scrolls.Count + (moving ? 1 : 0) + (dragging ? 1 : 0) >= MaxItems)
+            for (int i = 0; i < CursorCount; i++)
             {
-                if (ripples.Count > 0) { ripples.RemoveAt(0); continue; }
-                if (scrolls.Count > 0) { scrolls.RemoveAt(0); continue; }
-                break;
+                SlotState st = slots[i];
+                st.HasPos = false;
+                st.X = 0f; st.Y = 0f;
+                st.MoveFromX = 0f; st.MoveFromY = 0f; st.MoveToX = 0f; st.MoveToY = 0f;
+                st.MoveT0 = 0;
+                st.DragFromX = 0f; st.DragFromY = 0f; st.DragToX = 0f; st.DragToY = 0f;
+                st.DragDur = 0; st.DragButton = 0;
             }
         }
 
-        /// <summary>f79：记录一个光标拖影采样点（桌面像素）；同一位置 28ms 内不重复记。</summary>
-        static void AddTrail(float x, float y, int now)
-        {
-            if (trailN > 0)
-            {
-                int last = trailN - 1;
-                float dx = x - trailX[last], dy = y - trailY[last];
-                if (dx * dx + dy * dy < 0.49f && now - trailT[last] < 28) return;
-            }
-            if (trailN >= TrailMax)
-            {
-                for (int i = 1; i < TrailMax; i++)
-                {
-                    trailX[i - 1] = trailX[i]; trailY[i - 1] = trailY[i]; trailT[i - 1] = trailT[i];
-                }
-                trailN = TrailMax - 1;
-            }
-            trailX[trailN] = x; trailY[trailN] = y; trailT[trailN] = now;
-            trailN++;
-            lastTrailTick = now;
-        }
-
-        static bool DragFxAlive(int now)
-        {
-            if (dragT0 == 0) return false;
-            int end = dragEndAt != 0 ? dragEndAt : dragT0 + dragDur;
-            return now <= end + DragFadeMs;
-        }
-
-        static Color Accent(int button, int alpha)
-        {
-            if (button == 1) return Color.FromArgb(alpha, 255, 159, 64);    // 右键：琥珀橙
-            if (button == 2) return Color.FromArgb(alpha, 176, 114, 255);   // 中键：紫
-            return Color.FromArgb(alpha, 66, 168, 255);                     // 左键/默认：青蓝
-        }
+        // ============ 内部：定时器 / 绘制 ============
 
         static bool EnsureVisible()
         {
@@ -6698,6 +6778,14 @@ static class P
                 return true;
             }
             catch (Exception e) { LogErr(e); return false; }
+        }
+
+        static void FinishPaint(int now)
+        {
+            if (suspendPaint) return;
+            if (!EnsureVisible()) return;
+            StartClock();
+            Draw(now);
         }
 
         static void StartClock()
@@ -6724,15 +6812,11 @@ static class P
                 if (cursor == null || cursor.IsDisposed) { StopClock(); return; }
                 if (!CursorLayerAllowed()) { Clear(); return; }
                 int now = Environment.TickCount;
-                AdvanceMove(now);
-                for (int i = ripples.Count - 1; i >= 0; i--)
-                    if (now - ripples[i].T0 >= RippleMs) ripples.RemoveAt(i);
-                for (int i = scrolls.Count - 1; i >= 0; i--)
-                    if (now - scrolls[i].T0 >= ScrollMs) scrolls.RemoveAt(i);
-                if (dragEndAt != 0 && now - dragEndAt >= DragFadeMs) { dragT0 = 0; dragEndAt = 0; }
-                // 队列空且淡出结束 → 停表 + 藏窗（空闲零定时器、零重绘）
-                if (!moving && !dragging && !DragFxAlive(now) && ripples.Count == 0 && scrolls.Count == 0
-                    && now - lastEventTick >= HoldMs + FadeMs)
+                AdvanceAll(now);
+                bool any = false;
+                for (int i = 0; i < CursorCount; i++)
+                    if (SlotBusy(slots[i], now)) any = true;
+                if (!any)
                 {
                     StopClock();
                     if (cursor.Visible) cursor.Hide();
@@ -6748,37 +6832,59 @@ static class P
             }
         }
 
-        static void AdvanceMove(int now)
+        static bool PressBusy(SlotState st, int now)
         {
-            if (dragging)
+            int n = st.PressCount;
+            if (n > MaxPresses) n = MaxPresses;
+            for (int i = 0; i < n; i++)
             {
-                float p = (now - dragT0) / (float)dragDur;
+                int t = st.PressT0 + i * ClickGapMs;
+                if (now < t + DownMs) return true;
+            }
+            return false;
+        }
+
+        static bool SlotBusy(SlotState st, int now)
+        {
+            if (st.Moving || st.Dragging) return true;
+            if (st.HasPos && PressBusy(st, now)) return true;
+            if (st.HasPos && (now - st.LastEventTick) < HoldMs + FadeMs) return true;
+            return false;
+        }
+
+        static void AdvanceAll(int now)
+        {
+            for (int i = 0; i < CursorCount; i++) AdvanceSlot(slots[i], now);
+        }
+
+        static void AdvanceSlot(SlotState st, int now)
+        {
+            if (st.Dragging)
+            {
+                if (now < st.DragT0) { st.X = st.DragFromX; st.Y = st.DragFromY; return; }
+                float p = (now - st.DragT0) / (float)st.DragDur;
                 if (p >= 1f)
                 {
-                    cx = dragToX; cy = dragToY; dragging = false; dragEndAt = now;
-                    lastEventTick = now;
-                    AddTrail(cx, cy, now);
+                    st.X = st.DragToX; st.Y = st.DragToY; st.Dragging = false; st.DragEndAt = now;
+                    st.LastEventTick = now;
                     return;
                 }
                 if (p < 0f) p = 0f;
-                cx = dragFromX + (dragToX - dragFromX) * p;
-                cy = dragFromY + (dragToY - dragFromY) * p;
-                AddTrail(cx, cy, now);
+                st.X = st.DragFromX + (st.DragToX - st.DragFromX) * p;
+                st.Y = st.DragFromY + (st.DragToY - st.DragFromY) * p;
                 return;
             }
-            if (!moving) return;
-            float mp = (now - moveT0) / (float)MoveMs;
+            if (!st.Moving) return;
+            float mp = (now - st.MoveT0) / (float)MoveMs;
             if (mp >= 1f)
             {
-                cx = moveToX; cy = moveToY; moving = false;
-                AddTrail(cx, cy, now);
+                st.X = st.MoveToX; st.Y = st.MoveToY; st.Moving = false;
                 return;
             }
             if (mp <= 0f) return;
             float e = EaseOutCubic(mp);
-            cx = moveFromX + (moveToX - moveFromX) * e;
-            cy = moveFromY + (moveToY - moveFromY) * e;
-            AddTrail(cx, cy, now);
+            st.X = st.MoveFromX + (st.MoveToX - st.MoveFromX) * e;
+            st.Y = st.MoveFromY + (st.MoveToY - st.MoveFromY) * e;
         }
 
         static float EaseOutCubic(float t)
@@ -6789,56 +6895,53 @@ static class P
             return 1f - u * u * u;
         }
 
+        static float PressFactor(SlotState st, int now)
+        {
+            float press = 1f;
+            int n = st.PressCount;
+            if (n > MaxPresses) n = MaxPresses;
+            for (int i = 0; i < n; i++)
+            {
+                int el = now - (st.PressT0 + i * ClickGapMs);
+                if (el < 0 || el >= DownMs) continue;
+                float ps = 0.86f + 0.14f * EaseOutCubic(el / (float)DownMs);
+                if (ps < press) press = ps;
+            }
+            if (st.Dragging && now >= st.DragT0 && now <= st.DragT0 + st.DragDur)
+                press = Math.Min(press, 0.90f);
+            return press;
+        }
+
         static void Draw(int now)
         {
             if (cursor == null || cursor.IsDisposed || !cursor.IsHandleCreated) return;
             if (!cursor.Visible) return;
             if (!CursorLayerAllowed()) return;
-            AdvanceMove(now);
-            int idle = now - lastEventTick;
-            float arrowAlpha = 1f;
-            if (idle > HoldMs)
-            {
-                float f = 1f - (idle - HoldMs) / (float)FadeMs;
-                arrowAlpha = f < 0f ? 0f : (f > 1f ? 1f : f);
-            }
-            float sink = 0f;
-            float press = 1f;
-            for (int i = 0; i < ripples.Count; i++)
-            {
-                int el = now - ripples[i].T0;
-                if (el < 0 || el >= DownMs) continue;
-                float d = 1f - el / (float)DownMs;
-                if (d > sink) sink = d;
-                float ps = 0.84f + 0.16f * EaseOutCubic(el / (float)DownMs);
-                if (ps < press) press = ps;
-            }
-            if (dragging || (dragEndAt != 0 && now - dragEndAt < 140)) press = Math.Min(press, 0.86f);
-            PointF lp = cursor.ToLayer(cx, cy);
-            float lx = lp.X;
-            float ly = lp.Y + sink * 1.2f;          // 点击按下相位：箭头轻下沉
-            float ui = cursor.UiScale;              // 涟漪/特效仍用夹紧倍率（mini 上也看得见）
-            float real = cursor.RealScale;          // f57：光标本体跟真实缩放走（不夹 0.6）
+            AdvanceAll(now);
+            float ui = cursor.UiScale;
+            float real = cursor.RealScale;
             cursor.PaintFrame(delegate(Graphics g)
             {
-                DrawDragRibbon(g, now, ui);
-                DrawTrail(g, now, ui);
-                for (int i = 0; i < ripples.Count; i++) DrawRipple(g, ripples[i], now, ui);
-                for (int i = 0; i < scrolls.Count; i++) DrawScroll(g, scrolls[i], now, ui);
-                if (arrowAlpha > 0.004f)
+                for (int s = 0; s < CursorCount; s++)
                 {
-                    DrawCursorHalo(g, lx, ly, real, ui, arrowAlpha, now);
-                    DrawCursor(g, lx, ly, ui, real, arrowAlpha, press);
+                    SlotState st = slots[s];
+                    if (!st.HasPos) continue;
+                    int idle = now - st.LastEventTick;
+                    float alpha = 1f;
+                    if (idle > HoldMs)
+                    {
+                        float f = 1f - (idle - HoldMs) / (float)FadeMs;
+                        alpha = f < 0f ? 0f : (f > 1f ? 1f : f);
+                    }
+                    if (alpha <= 0.004f) continue;
+                    float press = PressFactor(st, now);
+                    PointF lp = cursor.ToLayer(st.X, st.Y);
+                    DrawCursor(g, s, lp.X, lp.Y, ui, real, alpha, press);
                 }
             });
         }
 
-        /// <summary>f59/追加需求1：目标显示像素 = clamp(round(32 * realScale), 10, 48)。
-        /// realScale 是 CursorOverlay 里 UpdateScale 的 sc = min(客户区/桌面) —— 未经
-        /// 0.6~1.5 夹紧的真实缩放。窗口越大/桌面越大，箭头按比例变小；1:1 时正好 32px。
-        /// 语义 = 光标盖住的「虚拟桌面像素」数基本恒定（跟着虚拟屏幕走），不是固定屏幕像素。
-        /// 三态：mini 320×180→10px（下限）、大窗 640×360→11px、1:1→32px。
-        /// realScale 异常（≤0 / NaN）时按 1:1 处理，绝不返回 0 让光标消失。</summary>
+        /// <summary>目标显示像素 = clamp(round(32 * realScale), 12, 48)。</summary>
         static int CursorTargetPx(float realScale)
         {
             float s = realScale;
@@ -6849,9 +6952,6 @@ static class P
             return px;
         }
 
-        /// <summary>f57：源帧仍按 32/48/64 三档，取「≥ targetPx 的最小档」—— 缩小时用大帧
-        /// 降采样（边缘不发虚），1:1（32px）走 32px 档，与 f56 的 100% 行为一致。
-        /// 加载（LoadImage 选帧）与绘制（DrawIconEx 目标框）共用此函数，杜绝两处漂移。</summary>
         static int CursorFrameIndex(int targetPx)
         {
             if (targetPx <= CursorSizes[0]) return 0;
@@ -6859,12 +6959,12 @@ static class P
             return 2;
         }
 
-        /// <summary>读取并缓存用户 .cur 素材（LoadImage 直接从多尺寸 .cur 挑最合适的帧，
-        /// 保留 32bpp alpha 与 (1,1) 热点）。失败时回退到内置 GDI+ 箭头，不让光标消失。</summary>
-        static IntPtr GetCursorIcon(int idx)
+        /// <summary>读取并缓存对应编号的 .cur 素材（每号三档），失败回退 GDI+ 箭头。</summary>
+        static IntPtr GetCursorIcon(int slot, int idx)
         {
-            if (cursorTried[idx]) return cursorIcons[idx];
-            cursorTried[idx] = true;
+            if (slot < 0 || slot >= CursorCount) slot = 0;
+            if (cursorTried[slot][idx]) return cursorIcons[slot][idx];
+            cursorTried[slot][idx] = true;
             try
             {
                 if (!cursorExitHooked)
@@ -6873,7 +6973,7 @@ static class P
                     cursorExitHooked = true;
                 }
                 string path = System.IO.Path.Combine(
-                    AppDomain.CurrentDomain.BaseDirectory, "assets", "cursors", CursorAsset);
+                    AppDomain.CurrentDomain.BaseDirectory, "assets", "cursors", CursorAssets[slot]);
                 if (!System.IO.File.Exists(path))
                 {
                     W_("cursor asset missing: " + path);
@@ -6882,67 +6982,49 @@ static class P
                 // IMAGE_CURSOR=2 / LR_LOADFROMFILE=0x0008；cx/cy 指定要挑的帧尺寸。
                 IntPtr h = LoadImage(IntPtr.Zero, path, 2, CursorSizes[idx], CursorSizes[idx], 0x0008);
                 if (h == IntPtr.Zero) h = LoadCursorFromFile(path);
-                cursorIcons[idx] = h;
-                W_("cursor asset " + CursorAsset + " size=" + CursorSizes[idx] + " loaded=" + (h != IntPtr.Zero));
+                cursorIcons[slot][idx] = h;
+                W_("cursor asset " + CursorNames[slot] + " size=" + CursorSizes[idx] + " loaded=" + (h != IntPtr.Zero));
                 return h;
             }
             catch (Exception e) { LogErr(e); return IntPtr.Zero; }
         }
 
-        /// <summary>统一退出清理：释放 LoadImage/LoadCursorFromFile 拿到的 HCURSOR。</summary>
+        /// <summary>统一退出清理：释放全部 5×3 个 .cur HCURSOR。</summary>
         public static void ReleaseCursorIcons()
         {
-            for (int i = 0; i < cursorIcons.Length; i++)
+            for (int s = 0; s < CursorCount; s++)
             {
-                try { if (cursorIcons[i] != IntPtr.Zero) DestroyCursor(cursorIcons[i]); } catch { }
-                cursorIcons[i] = IntPtr.Zero;
-                cursorTried[i] = false;
+                for (int i = 0; i < 3; i++)
+                {
+                    try { if (cursorIcons[s][i] != IntPtr.Zero) DestroyCursor(cursorIcons[s][i]); } catch { }
+                    cursorIcons[s][i] = IntPtr.Zero;
+                    cursorTried[s][i] = false;
+                }
             }
         }
 
-        static void DrawCursorHalo(Graphics g, float x, float y, float realScale, float ui, float alpha, int now)
+        static void DrawCursor(Graphics g, int slot, float x, float y, float ui, float realScale, float alpha, float press)
         {
-            if (alpha <= 0.004f) return;
-            float fx = Math.Max(ui, 0.85f);
-            int target = CursorTargetPx(realScale);
-            float rad = Math.Max(11.5f * fx, target * 0.68f);
-            int button = dragging ? dragButton : 0;
-            int pulse = dragging ? (int)(26 * (0.5 + 0.5 * Math.Sin(now * 0.013))) : 0;
-            int baseA = (int)Math.Round(alpha * (dragging ? 150 : 112));
-            fxFill.Color = Accent(button, Math.Min(255, baseA / 3));
-            g.FillEllipse(fxFill, x - rad, y - rad, rad * 2f, rad * 2f);
-            glowPen.Color = Accent(button, Math.Min(255, baseA / 2 + pulse / 3));
-            glowPen.Width = Math.Max(2.6f, 5.0f * fx);
-            g.DrawEllipse(glowPen, x - rad, y - rad, rad * 2f, rad * 2f);
-            ringPen.Color = Accent(button, Math.Min(255, baseA + 24 + pulse));
-            ringPen.Width = Math.Max(1.5f, 1.9f * fx);
-            g.DrawEllipse(ringPen, x - rad, y - rad, rad * 2f, rad * 2f);
-        }
-
-        static void DrawCursor(Graphics g, float x, float y, float ui, float realScale, float alpha, float press)
-        {
-            // f57：显示尺寸跟真实缩放走；源帧取「≥ target 的最小档」，再把该帧缩到 target。
             int target = CursorTargetPx(realScale);
             if (press < 0.999f)
             {
                 target = (int)Math.Round(target * press);
                 if (target < 8) target = 8;
             }
-            IntPtr h = GetCursorIcon(CursorFrameIndex(target));
+            IntPtr h = GetCursorIcon(slot, CursorFrameIndex(target));
             if (h == IntPtr.Zero)
             {
-                DrawArrow(g, x, y, ui, alpha);      // 资源缺失/加载失败：保留旧箭头兜底
+                DrawArrow(g, slot, x, y, ui, alpha);      // 资源缺失/加载失败：保留箭头兜底
                 return;
             }
-            // 热点：素材头是 32px 档的 (1,1)。缩到 target 后按同一比例映射，箭头尖端
-            // 仍然落在逻辑目标点（32px 时恰好仍是 1px，与 f56 完全一致；11px 时 0.34px）。
+            // 热点：素材头是 32px 档的 (1,1)，缩到 target 后按同一比例映射。
             float hot = CursorHotspot * (target / CursorBaseSize);
             int px = (int)Math.Round(x - hot);
             int py = (int)Math.Round(y - hot);
             cursor.DrawCursorIcon(h, target, px, py, alpha);
         }
 
-        static void DrawArrow(Graphics g, float x, float y, float ui, float alpha)
+        static void DrawArrow(Graphics g, int slot, float x, float y, float ui, float alpha)
         {
             int a = (int)Math.Round(255.0 * alpha);
             if (a <= 2) return;
@@ -6955,278 +7037,12 @@ static class P
             }
             arrowShadow.Color = Color.FromArgb(a * 60 / 255, 0, 0, 0);
             g.FillPolygon(arrowShadow, arrowShadowPts);
-            arrowFill.Color = Color.FromArgb(a, 255, 255, 255);
+            arrowFill.Color = SlotAccent(slot, a);
             g.FillPolygon(arrowFill, arrowPts);
-            arrowEdge.Color = Color.FromArgb(a, 26, 26, 30);
+            arrowEdge.Color = Color.FromArgb(a, 20, 24, 32);
             arrowEdge.Width = Math.Max(1f, 1.25f * k);
             arrowEdge.LineJoin = LineJoin.Round;
             g.DrawPolygon(arrowEdge, arrowPts);
-        }
-
-        // f79：拖动轨迹 ==== 发光宽线 + 主色线 + 内部高光 + 流动箭头 + 起点/抓取点/终点爆发
-        static void DrawDragRibbon(Graphics g, int now, float ui)
-        {
-            if (dragT0 == 0 || dragDur <= 0) return;
-            int endTick = dragEndAt != 0 ? dragEndAt : dragT0 + dragDur;
-            if (now < dragT0) return;
-            float fade = 1f;
-            if (!dragging && dragEndAt != 0 && now > dragEndAt)
-            {
-                float q = (now - dragEndAt) / (float)DragFadeMs;
-                if (q >= 1f) return;
-                fade = 1f - q;
-            }
-            float fx = Math.Max(ui, 0.85f);
-            PointF s = cursor.ToLayer(dragFromX, dragFromY);
-            PointF e = cursor.ToLayer(dragToX, dragToY);
-            PointF c = cursor.ToLayer(cx, cy);
-            float dfx = e.X - s.X, dfy = e.Y - s.Y;
-            float dist = (float)Math.Sqrt(dfx * dfx + dfy * dfy);
-            PointF head = (dragging && now <= endTick) ? c : e;
-
-            // 底层柔光
-            dragGlowPen.StartCap = LineCap.Round; dragGlowPen.EndCap = LineCap.Round;
-            dragGlowPen.Color = Accent(dragButton, (int)(72 * fade));
-            dragGlowPen.Width = Math.Max(5f, 9f * fx);
-            g.DrawLine(dragGlowPen, s, head);
-            // 主轨迹
-            dragCorePen.StartCap = LineCap.Round; dragCorePen.EndCap = LineCap.Round;
-            dragCorePen.Color = Accent(dragButton, (int)(226 * fade));
-            dragCorePen.Width = Math.Max(2.2f, 2.9f * fx);
-            g.DrawLine(dragCorePen, s, head);
-            // 内层高光
-            dragThinPen.Color = Color.FromArgb((int)(185 * fade), 255, 255, 255);
-            dragThinPen.Width = Math.Max(0.9f, 1.1f * fx);
-            g.DrawLine(dragThinPen, s, head);
-
-            // 起点标记
-            float r0 = Math.Max(2.4f, 4.4f * fx);
-            dragDotBrush.Color = Accent(dragButton, (int)(235 * fade));
-            g.FillEllipse(dragDotBrush, s.X - r0, s.Y - r0, r0 * 2f, r0 * 2f);
-            dragThinPen.Color = Color.FromArgb((int)(170 * fade), 255, 255, 255);
-            dragThinPen.Width = Math.Max(1f, 1.5f * fx);
-            g.DrawEllipse(dragThinPen, s.X - r0, s.Y - r0, r0 * 2f, r0 * 2f);
-
-            if (dragging)
-            {
-                // 沿轨迹流动的箭头
-                if (dist > 26f)
-                {
-                    float ux = dfx / dist, uy = dfy / dist;
-                    float px = -uy, py = ux;
-                    float phase = (now % 700) / 700f;
-                    dragChevPen.StartCap = LineCap.Round; dragChevPen.EndCap = LineCap.Round;
-                    dragChevPen.Width = Math.Max(1.6f, 2.2f * fx);
-                    for (int k = 0; k < 3; k++)
-                    {
-                        float t = (phase + k / 3f) % 1f;
-                        float mx = s.X + (c.X - s.X) * t, my = s.Y + (c.Y - s.Y) * t;
-                        float sz = Math.Max(3.6f, 5.4f * fx);
-                        chevPts[0] = new PointF(mx - ux * sz * 0.7f + px * sz, my - uy * sz * 0.7f + py * sz);
-                        chevPts[1] = new PointF(mx + ux * sz * 0.7f, my + uy * sz * 0.7f);
-                        chevPts[2] = new PointF(mx - ux * sz * 0.7f - px * sz, my - uy * sz * 0.7f - py * sz);
-                        float ca = 225f * fade * (0.45f + 0.55f * t);
-                        dragChevPen.Color = Accent(dragButton, (int)ca);
-                        g.DrawLines(dragChevPen, chevPts);
-                    }
-                }
-                // 当前抓取点脉冲圈
-                float pulse = 0.5f + 0.5f * (float)Math.Sin(now * 0.014);
-                float rr = (8.5f + 3.5f * pulse) * fx;
-                glowPen.Color = Accent(dragButton, (int)(70 + 40 * pulse));
-                glowPen.Width = Math.Max(3f, 5.5f * fx);
-                g.DrawEllipse(glowPen, c.X - rr, c.Y - rr, rr * 2f, rr * 2f);
-                ringPen.Color = Accent(dragButton, (int)(170 + 70 * pulse));
-                ringPen.Width = Math.Max(1.8f, 2.2f * fx);
-                g.DrawEllipse(ringPen, c.X - rr, c.Y - rr, rr * 2f, rr * 2f);
-            }
-            else if (dragEndAt != 0 && now >= dragEndAt)
-            {
-                // 松手：终点双圈扩散
-                float q = (now - dragEndAt) / (float)DragFadeMs;
-                if (q < 0f) q = 0f;
-                if (q < 1f)
-                {
-                    float ex = EaseOutCubic(q);
-                    float rr = (8f + 24f * ex) * fx;
-                    int a = (int)(230 * Math.Pow(1.0 - q, 1.25));
-                    ringPen.Color = Accent(dragButton, a);
-                    ringPen.Width = Math.Max(1.8f, 2.4f * fx);
-                    g.DrawEllipse(ringPen, e.X - rr, e.Y - rr, rr * 2f, rr * 2f);
-                    float rr2 = (4f + 14f * ex) * fx;
-                    int a2 = (int)(170 * Math.Pow(1.0 - q, 1.4));
-                    dragThinPen.Color = Color.FromArgb(a2, 255, 255, 255);
-                    dragThinPen.Width = Math.Max(1.1f, 1.6f * fx);
-                    g.DrawEllipse(dragThinPen, e.X - rr2, e.Y - rr2, rr2 * 2f, rr2 * 2f);
-                    dragDotBrush.Color = Accent(dragButton, (int)(210 * (1f - q)));
-                    float r1 = Math.Max(2.2f, 3.6f * fx);
-                    g.FillEllipse(dragDotBrush, e.X - r1, e.Y - r1, r1 * 2f, r1 * 2f);
-                }
-            }
-        }
-
-        // f79：移动拖影（最近 12 个采样点，按时间衰减）
-        static void DrawTrail(Graphics g, int now, float ui)
-        {
-            if (trailN < 1) return;
-            float fx = Math.Max(ui, 0.85f);
-            int button = (dragging || (dragEndAt != 0 && now - dragEndAt < DragFadeMs)) ? dragButton : 0;
-            trailPen.StartCap = LineCap.Round;
-            trailPen.EndCap = LineCap.Round;
-            trailPen.LineJoin = LineJoin.Round;
-            bool any = false;
-            for (int i = 1; i < trailN; i++)
-            {
-                int age = now - trailT[i];
-                if (age < 0) age = 0;
-                if (age > TrailMs) continue;
-                float rec = 1f - age / (float)TrailMs;
-                float a = 190f * rec * rec;
-                if (a <= 2f) continue;
-                PointF p1 = cursor.ToLayer(trailX[i - 1], trailY[i - 1]);
-                PointF p2 = cursor.ToLayer(trailX[i], trailY[i]);
-                trailPen.Color = Accent(button, (int)a);
-                trailPen.Width = Math.Max(1.2f, (1.2f + 3.2f * rec) * fx);
-                g.DrawLine(trailPen, p1, p2);
-                any = true;
-            }
-            if (!any) return;
-            int last = trailN - 1;
-            int ageL = now - trailT[last];
-            if (ageL >= 0 && ageL <= TrailMs)
-            {
-                float rec = 1f - ageL / (float)TrailMs;
-                PointF p = cursor.ToLayer(trailX[last], trailY[last]);
-                float rr = Math.Max(1.6f, (2.2f + 2.8f * rec) * fx);
-                dragDotBrush.Color = Accent(button, (int)(210f * rec));
-                g.FillEllipse(dragDotBrush, p.X - rr, p.Y - rr, rr * 2f, rr * 2f);
-            }
-        }
-
-        // f79：点击特效 ==== 青蓝/橙/紫主色 + 双圈 + 中心闪光 + 八向火花
-        static void DrawRipple(Graphics g, Ripple r, int now, float ui)
-        {
-            int el = now - r.T0;
-            if (el < 0 || el >= RippleMs) return;
-            float p = el / (float)RippleMs;
-            float e = EaseOutCubic(p);
-            float fade = (float)Math.Pow(1.0 - p, 1.15);
-            float fx = Math.Max(ui, 0.85f);
-            PointF c = cursor.ToLayer(r.X, r.Y);
-
-            // 中心柔光闪光（前 45%）
-            if (p < 0.45f)
-            {
-                float q = p / 0.45f;
-                float rad = (5f + 13f * q) * fx;
-                fxFill.Color = Accent(r.Button, (int)(105 * (1f - q)));
-                g.FillEllipse(fxFill, c.X - rad, c.Y - rad, rad * 2f, rad * 2f);
-            }
-            // 外发光主环
-            float rad1 = (9f + 32f * e) * fx;
-            glowPen.Color = Accent(r.Button, (int)(55 * fade));
-            glowPen.Width = Math.Max(3f, 6.5f * fx);
-            g.DrawEllipse(glowPen, c.X - rad1, c.Y - rad1, rad1 * 2f, rad1 * 2f);
-            ringPen.Color = Accent(r.Button, (int)(238 * fade));
-            ringPen.Width = Math.Max(1.8f, 2.4f * fx);
-            g.DrawEllipse(ringPen, c.X - rad1, c.Y - rad1, rad1 * 2f, rad1 * 2f);
-            // 延迟第二圈
-            if (p > 0.14f)
-            {
-                float p2 = (p - 0.14f) / 0.86f;
-                float e2 = EaseOutCubic(p2);
-                float fade2 = (float)Math.Pow(1.0 - p2, 1.45);
-                float rad2 = (5f + 23f * e2) * fx;
-                dragThinPen.Color = Accent(r.Button, (int)(185 * fade2));
-                dragThinPen.Width = Math.Max(1.2f, 1.7f * fx);
-                g.DrawEllipse(dragThinPen, c.X - rad2, c.Y - rad2, rad2 * 2f, rad2 * 2f);
-            }
-            // 八向火花
-            if (p < 0.82f)
-            {
-                float sa = (float)Math.Pow(1.0 - p / 0.82f, 1.45);
-                sparkPen.StartCap = LineCap.Round; sparkPen.EndCap = LineCap.Round;
-                sparkPen.Width = Math.Max(1.3f, 1.9f * fx);
-                sparkPen.Color = Accent(r.Button, (int)(230 * sa));
-                float rIn = (13f + 27f * e) * fx;
-                float len = (5.5f + 7.5f * (1f - p)) * fx;
-                for (int i = 0; i < 8; i++)
-                {
-                    double ang = i * Math.PI / 4.0 + Math.PI / 8.0;
-                    float ux = (float)Math.Cos(ang), uy = (float)Math.Sin(ang);
-                    sparkPts[0] = new PointF(c.X + ux * rIn, c.Y + uy * rIn);
-                    sparkPts[1] = new PointF(c.X + ux * (rIn + len), c.Y + uy * (rIn + len));
-                    g.DrawLines(sparkPen, sparkPts);
-                }
-            }
-            // 中心白点
-            if (p < 0.5f)
-            {
-                float q = p / 0.5f;
-                float cr = Math.Max(1.2f, 3.6f * (1f - q) * fx);
-                dragDotBrush.Color = Color.FromArgb((int)(230 * (1f - q)), 255, 255, 255);
-                g.FillEllipse(dragDotBrush, c.X - cr, c.Y - cr, cr * 2f, cr * 2f);
-            }
-        }
-
-        static void DrawScroll(Graphics g, ScrollFx s, int now, float ui)
-        {
-            int el = now - s.T0;
-            if (el < 0 || el >= ScrollMs) return;
-            float p = el / (float)ScrollMs;
-            float e = EaseOutCubic(p);
-            float fade = p < 0.15f ? p / 0.15f : (1f - p) / 0.55f;   // 前 15% 淡入、后 55% 淡出
-            if (fade > 1f) fade = 1f;
-            if (fade < 0f) fade = 0f;
-            int a = (int)Math.Round(238.0 * fade);
-            if (a <= 2) return;
-            float fx = Math.Max(ui, 0.85f);
-            PointF c = cursor.ToLayer(s.X, s.Y);
-            float x0 = c.X + 19f * fx;                       // 光标右侧
-            float y0 = c.Y - s.Dir * (12f * fx * e);         // 位移
-            float half = 4.8f * fx;
-            float dh = 5.2f * fx;
-            float tail = dh * 2.0f;
-            scrollPen.Color = Color.FromArgb(a * 70 / 255, 0, 0, 0);
-            scrollPen.Width = Math.Max(3.2f, 4.4f * fx);
-            scrollPen.StartCap = LineCap.Round;
-            scrollPen.EndCap = LineCap.Round;
-            scrollPen.LineJoin = LineJoin.Round;
-            float ox = 1.2f * fx, oy = 1.2f * fx;
-            if (s.Dir > 0)
-            {
-                chevPts[0] = new PointF(x0 - half + ox, y0 + dh + oy);
-                chevPts[1] = new PointF(x0 + ox, y0 + oy);
-                chevPts[2] = new PointF(x0 + half + ox, y0 + dh + oy);
-                g.DrawLines(scrollPen, chevPts);
-                g.DrawLine(scrollPen, x0 + ox, y0 + oy, x0 + ox, y0 + tail + oy);
-            }
-            else
-            {
-                chevPts[0] = new PointF(x0 - half + ox, y0 - dh + oy);
-                chevPts[1] = new PointF(x0 + ox, y0 + oy);
-                chevPts[2] = new PointF(x0 + half + ox, y0 - dh + oy);
-                g.DrawLines(scrollPen, chevPts);
-                g.DrawLine(scrollPen, x0 + ox, y0 + oy, x0 + ox, y0 - tail + oy);
-            }
-            scrollPen.Color = Accent(0, a);
-            scrollPen.Width = Math.Max(1.8f, 2.4f * fx);
-            if (s.Dir > 0)
-            {
-                chevPts[0] = new PointF(x0 - half, y0 + dh);
-                chevPts[1] = new PointF(x0, y0);
-                chevPts[2] = new PointF(x0 + half, y0 + dh);
-                g.DrawLines(scrollPen, chevPts);
-                g.DrawLine(scrollPen, x0, y0, x0, y0 + tail);
-            }
-            else
-            {
-                chevPts[0] = new PointF(x0 - half, y0 - dh);
-                chevPts[1] = new PointF(x0, y0);
-                chevPts[2] = new PointF(x0 + half, y0 - dh);
-                g.DrawLines(scrollPen, chevPts);
-                g.DrawLine(scrollPen, x0, y0, x0, y0 - tail);
-            }
         }
 
         // f56：.cur 资源加载（只读文件，不注入、不改系统光标）
