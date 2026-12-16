@@ -33,7 +33,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f76-restore";
+    const string BuildTag = "f77-settings";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");

@@ -70,7 +70,7 @@ const CREDWPF = join(here, 'tools', 'credwpf.exe')
 // f71：必须与 tools/dsvd.cs 的 GuestKeyBuildTag / guestkey.cs 的 BuildTag 一致。
 // DSH 卸载重装/热重载插件后旧 dsvd.exe 可能还活着（还是旧 guestkey / 旧弹窗守卫），
 // spawnHost 发现 status.json 里的 build 不是这个值，就先停旧宿主再起新版。
-const EXPECTED_HOST_BUILD = 'f76-restore'
+const EXPECTED_HOST_BUILD = 'f77-settings'
 
 const DEFAULT_SETTINGS = {
   width: 0,          // 0 = 跟随屏幕工作区
@@ -708,12 +708,16 @@ export function apply(ctx) {
   const disposers = []
 
   function route(method, path, handler) {
+    const allowed = Array.isArray(method) ? method : [method]
     const entry = {
       kind: 'exact',
       path,
       handler: async (req, res) => {
         if (!isLoopback(req.socket?.remoteAddress ?? '')) return json(res, 403, { ok: false, error: 'loopback-only' })
-        if (req.method !== method) return json(res, 405, { ok: false, error: 'method-not-allowed' })
+        // f77：DSH webServer 的 exact 路由只按 path 去重，同一路径的 GET/POST 必须
+        // 合并在同一个 handler 里分发；分别 register 会让第二个 POST 被当成
+        // duplicate 复用 GET handler，POST 永远 405，前端就报「宿主桥接未就绪」。
+        if (!allowed.includes(req.method)) return json(res, 405, { ok: false, error: 'method-not-allowed' })
         try {
           await handler(req, res)
         } catch (error) {
@@ -925,12 +929,13 @@ export function apply(ctx) {
     json(res, 200, { ok: true })
   })
 
-  /* 设置：分辨率 / 画质 / 优先级 / 窗口模式，改完重启宿主生效 */
-  route('GET', '/dsh-virtual-desktop/settings', (req, res) => {
-    json(res, 200, { ok: true, settings: readSettings() })
-  })
-
-  route('POST', '/dsh-virtual-desktop/settings', async (req, res) => {
+  /* 设置：分辨率 / 画质 / 优先级 / 窗口模式，改完重启宿主生效。
+     f77：GET + POST 同一路径只能注册一次（DSH webServer 按 path 去重），
+     否则 POST 会命中 GET handler 返回 405，前端误报「宿主桥接未就绪」。 */
+  route(['GET', 'POST'], '/dsh-virtual-desktop/settings', async (req, res) => {
+    if (req.method === 'GET') {
+      return json(res, 200, { ok: true, settings: readSettings() })
+    }
     const body = await readBody(req)
     const settings = saveSettings(body.settings ?? body)
     let restarted = false

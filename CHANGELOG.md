@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f77（2026-12-16 设置页点「应用」报「宿主桥接未就绪，重启 DSH 后重试」，全屏设置无法应用）
+
+- **根因（`index.js` 路由注册）**：DSH `ctx.webServer.register({kind:'exact', path})` 的 exact 路由按 **path 去重，不区分 HTTP method**。原代码对 `/dsh-virtual-desktop/settings` 连续注册了 `GET` 和 `POST` 两条：第一条 GET 成功，第二条 POST 抛 `duplicate exact route` 被 catch 里 `reuse` 静默丢弃；于是该 path 上实际只有 GET handler，前端 `POST /dsh-virtual-desktop/settings` 命中 GET handler 的 `req.method !== 'GET'` 分支返回 **405**。客户端 `request()` 把 404/405 当作「该候选 URL 无路由」继续试下一个，所有候选都 405 后 `lastError` 为空，抛出误导文案「宿主桥接未就绪，重启 DSH 后重试」。`plugin.log` 每次启动都有 `route already registered, reuse: /dsh-virtual-desktop/settings` 正是此问题。
+- **修复**：`route()` 支持传入 method 数组；`/dsh-virtual-desktop/settings` 改为**只注册一次** `route(['GET','POST'], ...)`，handler 内按 `req.method` 分发 GET（读设置）与 POST（保存设置 + 需要时重启宿主）。其余单 method 路由不变。
+- **验证**：用模拟 DSH webServer（按 path 去重、duplicate 报错）加载 `index.js` 实测：GET /settings 200 返回设置；POST /settings 200 保存 `windowMode:"full"` 并返回 `settings.windowMode=full`；重新 GET 读到 full。真实 DSH 重启后 `plugin.log` 不再出现 settings 的 `route already registered`，前端设置页保存不再 405。
+- `GuestKeyBuildTag` / `guestkey.cs BuildTag` / `EXPECTED_HOST_BUILD` 升至 `f77-settings`，`package.json` 0.5.32；`dsvd.exe`、`guestkey.exe` 重编译并同步安装目录。
+
 ## 未发布 · f76（2026-12-16 小窗模式拖 DSH 右边框：缩小后小屏跟随右边框，但拉回原宽时小屏仍停在缩窄后的旧右缘位置）
 
 - **根因（f75 引入的回归）**：f75 在 `FollowOwnerMove()` / `CheckUi()` 的边界夹紧分支里，把 `ClampMini()` 后的临时位置写回了 `miniOwnerOffset`。DSH 右边框缩窄时小屏被推着左移（正确），但 `miniOwnerOffset` 也被永久改成窄窗右缘的相对偏移；再拉宽右边框时 `want = owner + 新 offset` 仍在窄位，所以小屏停在旧窄右缘，只有拖 DSH 顶栏移动窗口时才按这个新 offset 跟着走。
