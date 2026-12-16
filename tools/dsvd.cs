@@ -44,10 +44,13 @@ static class DpiFix
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
     const int HORZRES = 8;          // 逻辑桌面宽度（DPI-unaware 进程被虚拟化后的值）
+    const int VERTRES = 10;         // 逻辑桌面高度
     const int DESKTOPHORZRES = 118; // 物理桌面宽度（不受 DPI 虚拟化影响）
+    const int DESKTOPVERTRES = 117; // 物理桌面高度
     static bool probed;
     static double scale = 1.0;
     static string source = "default-96";
+    static int physW = 0, physH = 0;
     public static double Scale
     {
         get
@@ -57,6 +60,26 @@ static class DpiFix
         }
     }
     public static string Source { get { Ensure(); return source; } }
+    /// <summary>f71：宿主主屏物理像素尺寸（DESKTOPHORZRES/DESKTOPVERTRES，不受 DPI 虚拟化影响）。
+    /// 子会话桌面必须用这个尺寸 + 相同缩放百分比，Explorer 图标网格才会与主屏一一对应。</summary>
+    public static int PhysicalWidth
+    {
+        get
+        {
+            Ensure();
+            if (physW > 0) return physW;
+            try { return (int)Math.Round(Screen.PrimaryScreen.Bounds.Width * Scale); } catch { return 0; }
+        }
+    }
+    public static int PhysicalHeight
+    {
+        get
+        {
+            Ensure();
+            if (physH > 0) return physH;
+            try { return (int)Math.Round(Screen.PrimaryScreen.Bounds.Height * Scale); } catch { return 0; }
+        }
+    }
     static void Ensure()
     {
         if (probed) return;
@@ -75,16 +98,18 @@ static class DpiFix
             {
                 try
                 {
-                    int physW = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    int pw = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    int ph = GetDeviceCaps(hdc, DESKTOPVERTRES);
                     int logW = GetDeviceCaps(hdc, HORZRES);
-                    if (physW > 0 && logW > 0)
+                    if (pw > 0 && logW > 0)
                     {
-                        double s = physW / (double)logW;
+                        physW = pw; physH = ph > 0 ? ph : 0;
+                        double s = pw / (double)logW;
                         if (s >= 0.99 && s <= 4.0)
                         {
-                            if (Math.Abs(s - 1.0) <= 0.004) { scale = 1.0; source = "gdi:100%(" + physW + "/" + logW + ")"; return; }
+                            if (Math.Abs(s - 1.0) <= 0.004) { scale = 1.0; source = "gdi:100%(" + pw + "/" + logW + ")"; return; }
                             scale = Math.Round(s, 4);
-                            source = "gdi:phys/logical(" + physW + "/" + logW + ")";
+                            source = "gdi:phys/logical(" + pw + "/" + logW + ")";
                             return;
                         }
                     }
@@ -238,7 +263,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f70-dialog";
+    const string GuestKeyBuildTag = "f71-dpi";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -787,12 +812,19 @@ static class P
     // ---------------- 宿主 ----------------
     static void Run()
     {
-        // 关键：子会话桌面始终用「整块屏幕的分辨率」（1920×1080），窗口再把它缩放进来。
-        // 这样图标坐标和主桌面一致，不会因为远端只有 640×360 被 Windows 重新排成 6 列。
+        // 关键：子会话桌面始终用「宿主物理整屏分辨率 + 宿主 DPI 缩放」，
+        // 窗口再把它缩放进来。这样图标大小/网格位置和主桌面一一对应，
+        // 不会因为远端只有 640×360 被 Windows 重排，也不会在 150% 屏幕上
+        // 因为远端 100% 缩放导致图标比主屏小一圈、位置对不上（f71）。
         var bounds = Screen.PrimaryScreen.Bounds;
         var work = Screen.PrimaryScreen.WorkingArea;
-        int rw = W > 0 ? W : bounds.Width;
-        int rh = H > 0 ? H : bounds.Height;
+        int hostPhysW = DpiFix.PhysicalWidth;
+        int hostPhysH = DpiFix.PhysicalHeight;
+        if (hostPhysW <= 0) hostPhysW = (int)Math.Round(bounds.Width * DpiFix.Scale);
+        if (hostPhysH <= 0) hostPhysH = (int)Math.Round(bounds.Height * DpiFix.Scale);
+        int rw = W > 0 ? W : hostPhysW;
+        int rh = H > 0 ? H : hostPhysH;
+        W_("host screen logical=" + bounds.Width + "x" + bounds.Height + " physical=" + hostPhysW + "x" + hostPhysH + " dpiScale=" + DpiFix.Scale.ToString("0.###") + " remoteDesktop=" + rw + "x" + rh);
         bool bootMini = Mode == "mini";
         int cw = bootMini ? (MiniRect.Width > 100 ? MiniRect.Width : MiniW)
                          : (WindowMode == "full" ? work.Width : 640);
@@ -965,6 +997,24 @@ static class P
         Set(ocx, "Domain", Environment.MachineName);
         Set(ocx, "DesktopWidth", W);
         Set(ocx, "DesktopHeight", H);
+
+        // f71：把宿主 DPI 缩放同步给子会话（以前误设在 AdvancedSettings 上，属性不存在
+        // 每次都失败 → 子会话永远 100% 缩放，150% 屏幕图标比主屏小一圈/位置对不上）。
+        // IMsRdpExtendedSettings 的 DesktopScaleFactor/DeviceScaleFactor 必须在 Connect 前设置；
+        // 映射与 mstsc 一致：100→100/100，125→125/140，150/175→150/140，200+→200/180。
+        try
+        {
+            int dpiPct = (int)Math.Round(DpiFix.Scale * 100.0);
+            uint dsf = dpiPct == 125 ? 125u : (dpiPct >= 140 && dpiPct <= 175 ? 150u : (dpiPct >= 176 ? 200u : 100u));
+            uint devSf = dpiPct == 125 || (dpiPct >= 140 && dpiPct <= 175) ? 140u : (dpiPct >= 176 ? 180u : 100u);
+            object vd = dsf;
+            ext.put_Property("DesktopScaleFactor", ref vd);
+            W_("ext.DesktopScaleFactor=" + dsf + " (host " + dpiPct + "%) -> " + ExtGet(ext, "DesktopScaleFactor"));
+            object vv = devSf;
+            ext.put_Property("DeviceScaleFactor", ref vv);
+            W_("ext.DeviceScaleFactor=" + devSf + " -> " + ExtGet(ext, "DeviceScaleFactor"));
+        }
+        catch (Exception e) { W_("ext scale factor failed " + e.GetType().Name + " " + e.Message); }
 
         object adv = null;
         foreach (var n in new[] { "AdvancedSettings9", "AdvancedSettings8", "AdvancedSettings" })
@@ -1339,8 +1389,8 @@ static class P
             SA(adv, "CachePersistenceActive", true);
         }
 
-        // 高分辨率缩放：跟随宿主 DPI
-        try { SA(adv, "DesktopScaleFactor", 100); } catch { }
+        // f71：DPI 缩放已改到 IMsRdpExtendedSettings.DesktopScaleFactor/DeviceScaleFactor（Connect 前），
+        // 原 AdvancedSettings9.DesktopScaleFactor 属性不存在，已移除。
     }
 
     // f52/B1：连接后一次性把 ax 的每个子窗口 class+rect 打进日志，判断鼠标实际落在哪个子窗口。
@@ -1988,6 +2038,7 @@ static class P
             catch { }
             string json = "{\"connected\":" + (ok ? "true" : "false") + ",\"state\":" + state +
                           ",\"text\":\"" + text + "\"" +
+                          ",\"build\":\"" + GuestKeyBuildTag + "\"" +
                           ",\"childSession\":" + (hasChild ? child.ToString() : "0") +
                           ",\"width\":" + W + ",\"height\":" + H +
                           ",\"quality\":\"" + Quality + "\",\"priority\":\"" + Priority + "\"" +
@@ -2017,6 +2068,11 @@ static class P
         catch { }
     }
 
+    static string ExtGet(IMsRdpExtendedSettings e, string n)
+    {
+        try { object v = e.get_Property(n); return Convert.ToString(v); }
+        catch (Exception ex) { return "err:" + ex.GetType().Name; }
+    }
     static object SafeGet(object o, string n)
     {
         try { return o.GetType().InvokeMember(n, System.Reflection.BindingFlags.GetProperty, null, o, null); } catch { return "?"; }
@@ -4668,27 +4724,81 @@ static class P
     /// 「子会话重新登录后生效」，宿主不跨会话杀进程（设计 §3.6 已知约束）。
     /// </summary>
     /// <summary>
-    /// f70：旧 guestkey 进程还活着的子会话全部注销，让被锁的 guestkey.exe 释放。
-    /// 只碰「跑着 guestkey 且不在当前会话」的会话；返回是否发起过注销。
+    /// f71：通用解决「重装插件后弹窗仍在 / 子会话跑着老 guestkey」。
+    /// 旧逻辑只看子会话里「有 guestkey 进程」就注销，没看版本；而且 f70 里
+    /// 版本戳已是新版时直接 return，根本不调用本函数 —— 用户Uninstall/重装插件后
+    /// 仍接回同一个旧子会话，里面是老 guestkey（无弹窗守卫），弹窗永远在。
+    /// 现在：枚举所有 guestkey* 进程（含被改名成 guestkey.old-* 的），逐会话校验
+    /// 「运行标记 guestkey.runtime.&lt;sid&gt; 的 BuildTag + PID」；老版本/无标记的
+    /// 子会话直接注销重建。另：WTS 报告的子会话若没有健康的 guestkey 进程，
+    /// 也注销重登一次，让 Startup 快捷方式重新拉起新版。
     /// </summary>
+    static bool GuestKeySessionHealthy(int sid, System.Collections.Generic.HashSet<int> pids)
+    {
+        try
+        {
+            string marker = Path.Combine(Dir, "guestkey.runtime." + sid);
+            if (!File.Exists(marker)) return false;
+            string txt = File.ReadAllText(marker, Encoding.UTF8).Trim();
+            string[] parts = txt.Split('|');
+            if (parts.Length < 3) return false;
+            if (parts[0] != GuestKeyBuildTag) return false;
+            int markerPid, markerSid;
+            if (!int.TryParse(parts[1], out markerPid)) return false;
+            if (!int.TryParse(parts[2], out markerSid) || markerSid != sid) return false;
+            return pids != null && pids.Contains(markerPid);
+        }
+        catch { return false; }
+    }
+
     static bool LogoffStaleGuestKeySessions()
     {
         bool any = false;
         try
         {
             int mySid = Process.GetCurrentProcess().SessionId;
-            var sids = new System.Collections.Generic.HashSet<int>();
-            foreach (var p in Process.GetProcessesByName("guestkey"))
+            var gkBySid = new System.Collections.Generic.Dictionary<int, System.Collections.Generic.HashSet<int>>();
+            foreach (var p in Process.GetProcesses())
             {
                 try
                 {
+                    string pn = p.ProcessName;
+                    if (!pn.StartsWith("guestkey", StringComparison.OrdinalIgnoreCase)) continue;
                     int sid = p.SessionId;
-                    if (sid > 0 && sid != mySid) sids.Add(sid);
+                    if (sid <= 0 || sid == mySid) continue;
+                    System.Collections.Generic.HashSet<int> set;
+                    if (!gkBySid.TryGetValue(sid, out set)) { set = new System.Collections.Generic.HashSet<int>(); gkBySid[sid] = set; }
+                    set.Add(p.Id);
                 }
                 catch { }
                 finally { try { p.Dispose(); } catch { } }
             }
-            foreach (int sid in sids)
+
+            var stale = new System.Collections.Generic.HashSet<int>();
+            foreach (var kv in gkBySid)
+            {
+                if (!GuestKeySessionHealthy(kv.Key, kv.Value))
+                {
+                    W_("guestkey session " + kv.Key + " unhealthy (marker/build mismatch, pids=" + string.Join(",", new System.Collections.Generic.List<int>(kv.Value).ConvertAll(x => x.ToString()).ToArray()) + "), expected " + GuestKeyBuildTag);
+                    stale.Add(kv.Key);
+                }
+            }
+            uint childId = 0;
+            try
+            {
+                if (WTSGetChildSessionId(out childId) && childId > 0 && childId != (uint)mySid)
+                {
+                    int cs = (int)childId;
+                    if (!gkBySid.ContainsKey(cs))
+                    {
+                        W_("child session " + cs + " active but no guestkey process, will logoff to restart startup agent");
+                        stale.Add(cs);
+                    }
+                }
+            }
+            catch { }
+
+            foreach (int sid in stale)
             {
                 IntPtr h = WTSOpenServer(null);
                 bool ok = false;
@@ -4700,23 +4810,72 @@ static class P
             }
             if (any)
             {
-                // 等旧进程真正退出（最多 5s），否则文件仍被锁。
-                int deadline = Environment.TickCount + 5000;
+                // f71：必须等整间旧会话真正注销完（所有进程退出），只等 guestkey 不够 ——
+                // guestkey 先死，Explorer/会话还要 2~5 秒才拆完；此时马上 Connect 会连进
+                // 正在注销的会话，几秒后 RDP 自己被踢断（ext=2 disconnected）。最多等 20s。
+                int deadline = Environment.TickCount + 20000;
                 while (Environment.TickCount < deadline)
                 {
                     bool left = false;
-                    foreach (var p in Process.GetProcessesByName("guestkey"))
+                    foreach (var p in Process.GetProcesses())
                     {
-                        try { if (p.SessionId != mySid) left = true; } catch { }
+                        try
+                        {
+                            int sid = p.SessionId;
+                            if (sid != mySid && stale.Contains(sid)) { left = true; }
+                        }
+                        catch { }
                         finally { try { p.Dispose(); } catch { } }
+                        if (left) break;
                     }
                     if (!left) break;
-                    Thread.Sleep(200);
+                    Thread.Sleep(250);
+                }
+                foreach (int sid in stale)
+                {
+                    try { File.Delete(Path.Combine(Dir, "guestkey.runtime." + sid)); } catch { }
                 }
             }
         }
         catch (Exception e) { W_("guestkey logoff stale sessions failed " + e.GetType().Name + " " + e.Message); }
         return any;
+    }
+
+    /// <summary>f71：确保子会话登录时一定会拉起 guestkey。
+    /// 之前 BuildTag 注释里写「Startup 快捷方式」但插件源码从未创建过它 —— 只在本机
+    /// 历史手工部署过。任何新用户/卸载重装后快捷方式缺失，guestkey 根本不会启动，
+    /// 弹窗守卫自然不跑。这里每次宿主启动都创建/覆盖修复该 .lnk（目标固定为
+    /// %APPDATA%\dsh-virtual-desktop\guestkey.exe），不依赖安装器/管理员权限。</summary>
+    static void EnsureStartupShortcut()
+    {
+        try
+        {
+            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (string.IsNullOrEmpty(startup)) return;
+            Directory.CreateDirectory(startup);
+            string lnk = Path.Combine(startup, "DSH输入代理.lnk");
+            bool ok = false;
+            string err = "";
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t != null)
+                {
+                    object sh = Activator.CreateInstance(t);
+                    object sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+                    Type st = sc.GetType();
+                    st.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { DeployedGuestKey });
+                    st.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { DeployDir });
+                    st.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "DSH 虚拟桌面输入代理" });
+                    st.InvokeMember("WindowStyle", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { 7 });
+                    st.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+                    ok = true;
+                }
+            }
+            catch (Exception e1) { err = e1.GetType().Name + ": " + e1.Message; }
+            W_("startup shortcut ensured: " + lnk + " -> " + DeployedGuestKey + (ok ? " (ok)" : (" (FAILED " + err + ")")));
+        }
+        catch (Exception e) { W_("ensure startup shortcut failed " + e.GetType().Name + " " + e.Message); }
     }
 
     static void DeployGuestKey()
@@ -4730,6 +4889,7 @@ static class P
                 return;
             }
             Directory.CreateDirectory(DeployDir);
+            EnsureStartupShortcut();
             string haveVer = "";
             try { if (File.Exists(GuestKeyVersionFile)) haveVer = File.ReadAllText(GuestKeyVersionFile, Encoding.UTF8).Trim(); } catch { }
             bool needCopy = !File.Exists(DeployedGuestKey) || haveVer != GuestKeyBuildTag;
@@ -4743,6 +4903,13 @@ static class P
                 }
                 catch { needCopy = true; }
             }
+
+            // f71：不管磁盘版本戳是否已是新版，都要检查「正在跑的 guestkey」是不是新版。
+            // 之前 needCopy=false 直接 return，旧子会话里的老 guestkey 永远不会被换掉，
+            // 卸载重装 DSH 插件也还是接回同一间旧会话 → CrossDeviceResume 弹窗一直在。
+            // 现在用运行标记 guestkey.runtime.<sid> + 进程 PID 校验；不匹配就注销旧会话。
+            bool staleLoggedOff = LogoffStaleGuestKeySessions();
+            if (staleLoggedOff) needCopy = true; // 释放文件锁后强制重铺一次，防「版本戳新、镜像其实旧」的残留态
             if (!needCopy) { W_("guestkey up to date tag=" + GuestKeyBuildTag); ProbeGuestKeyVersion(); return; }
 
             // f70（通用自动升级，无需用户重装/逐台处理）：旧版 guestkey 还在子会话里跑时，
@@ -4750,8 +4917,6 @@ static class P
             // 没有 DIALOGGUARD，弹窗一直留在虚拟桌面中央。删插件重装也没用——旧子会话还在。
             // 现在：先注销跑着旧 guestkey 的子会话（释放文件锁），再覆盖部署；下次 Connect
             // 会新建子会话，Startup 快捷方式自然拉起新版 guestkey。
-            LogoffStaleGuestKeySessions();
-
             bool copied = false;
             string how = "";
             try

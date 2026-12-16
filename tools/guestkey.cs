@@ -33,10 +33,26 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f70-dialog";
+    const string BuildTag = "f71-dpi";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
+
+    /// <summary>f71：运行中 guestkey 的版本/进程标记（%TEMP%\vd\guestkey.runtime.&lt;sid&gt;）。
+    /// 宿主不能只信磁盘上的 guestkey.version —— 旧子会话里的老 guestkey 进程还活着，
+    /// 重装插件后接回同一子会话，弹窗守卫永远不生效。宿主启动时用「进程 + 此标记」
+    /// 判断子会话是否真的跑着新版，不匹配就注销旧子会话重建。</summary>
+    public static string RuntimeMarkerPath(int sid) { return Path.Combine(Dir, "guestkey.runtime." + sid); }
+    static void WriteRuntimeMarker(uint sid)
+    {
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            int pid = Process.GetCurrentProcess().Id;
+            File.WriteAllText(RuntimeMarkerPath((int)sid), BuildTag + "|" + pid + "|" + sid + "|" + DateTime.Now.Ticks);
+        }
+        catch { }
+    }
 
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
@@ -1386,6 +1402,7 @@ static class GuestKey
         {
             if (!created) { Log("already running session " + me); return; }
             Log("start session " + me + " console " + console);
+            WriteRuntimeMarker(me); // f71：先落运行标记，宿主据此识别「这间子会话跑的是哪版」
             // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
             // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
             // f61/公共桌面兜底：版本戳 f61-edge；管道命令清单不变，额外起 WMI 事件守卫。
@@ -1393,9 +1410,9 @@ static class GuestKey
             // f63/图标重建兜底：版本戳 f63-edge；命令清单仍不变，FIXEDGE 扫描后加
             // 「用户桌面无 Edge .lnk 时从 Start Menu 母本重建」分支（需重登一次生效）。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
+            StartDesktopDialogGuard();  // f66/f71：最优先起弹窗守卫（登录后第一秒就挡住系统报错框）
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             StartEdgeLaunchGuardPoll(); // f64：非管理员可用的默认 profile Edge 轮询拦截（开始菜单固定项/任意启动路径）
-            StartDesktopDialogGuard();  // f66：自动关掉子会话桌面正中间的系统启动失败报错框（CrossDeviceResume 等）
             while (true)
             {
                 try

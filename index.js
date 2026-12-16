@@ -67,6 +67,10 @@ const RESULT_PATH = join(VD_DIR, 'vd-result.json')
 const CAP_PATH = join(VD_DIR, 'vd-cap.jpg')
 const DSVD = join(here, 'tools', 'dsvd.exe')
 const CREDWPF = join(here, 'tools', 'credwpf.exe')
+// f71：必须与 tools/dsvd.cs 的 GuestKeyBuildTag / guestkey.cs 的 BuildTag 一致。
+// DSH 卸载重装/热重载插件后旧 dsvd.exe 可能还活着（还是旧 guestkey / 旧弹窗守卫），
+// spawnHost 发现 status.json 里的 build 不是这个值，就先停旧宿主再起新版。
+const EXPECTED_HOST_BUILD = 'f71-dpi'
 
 const DEFAULT_SETTINGS = {
   width: 0,          // 0 = 跟随屏幕工作区
@@ -553,8 +557,18 @@ function waitForAuth(limitMs = 240000) {
 function spawnHost(options = {}) {
   const hidden = options.hidden === true
   if (dsvdAlive()) {
-    if (hidden) { try { writeFileSync(HIDE_FLAG, '1') } catch {} }
-    return { ok: true, already: true }
+    const st = readJson(STATUS_PATH, null)
+    const build = st && typeof st.build === 'string' ? st.build : ''
+    // 刚起的宿主可能还没写出第一份 status.json：给 15 秒启动宽限，别自己把自己杀掉。
+    const startingFresh = build === '' && state.proc && state.proc.exitCode === null && Date.now() - state.startedAt < 15000
+    if (build === EXPECTED_HOST_BUILD || startingFresh) {
+      if (hidden) { try { writeFileSync(HIDE_FLAG, '1') } catch {} }
+      return { ok: true, already: true }
+    }
+    // f71：运行中的宿主是旧构建（卸载/重装插件前遗留）。先停掉，再起新版 dsvd，
+    // 新 dsvd 启动时会校验子会话里的 guestkey 并把旧子会话注销重建。
+    log('dsvd build mismatch (running=' + (build || 'none') + ', expected=' + EXPECTED_HOST_BUILD + '), restarting host')
+    try { stopHost() } catch {}
   }
   if (!existsSync(DSVD)) {
     state.lastOpenError = 'dsvd.exe 缺失'
