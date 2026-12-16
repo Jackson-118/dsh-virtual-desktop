@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f73（2026-12-16 通用 DPI：去掉分档硬编码，任意 Windows 缩放档位 100%–500% 1:1 同步）
+
+- **f72 只按 150% 本机验证，映射仍是分档硬编码；175% 会被降成 150%、225/250/300/350% 会被降成 200%**（`tools/dsvd.cs` `Run()`，tag `f73-dpi`）：原映射 `125→125/140，140~175→150/140，≥176→200/180` 是为了绕开 `DeviceScaleFactor` 只接受 100/140/180 的限制而按静态分档写的，导致 175% 机器下发 150% → 子会话图标比真实桌面小 150/175，>200% 机器全部下发 200%。现改为：`DesktopScaleFactor` 直接下发宿主的实际百分比（夹到 RDP 支持的 100–500，不再分档）；`DeviceScaleFactor` 只取 100/140/180 中离宿主百分比最近的合法值（≤120→100，121–160→140，≥161→180）。两个属性各自独立 try/catch，任何一个失败都不影响另一个和后续连接。
+  - 临时测试宿主（`%TEMP%ddpi\dsvd.exe`，通过环境变量强制 dsf/dev）本机实测子会话 GDI 实际百分比：`dsf=175/dev=180`→`pct=175 OK 1:1`（旧 `150/140` 同样条件→`pct=150 MISMATCH`）；`200/180`→`pct=200 OK`；`225/180`→`pct=225 OK`；`300/180`→`pct=300 OK`；`350/180`→`pct=350 OK`。证明显式子会话和 Windows RDP 接受 100–500 任意整数百分比，不需要也不应该分档。
+  - **75%**：不是 Windows 系统缩放可选值（设置界面最低 100%，自定义范围 100%–500%）；实测向下发 `DesktopScaleFactor=75` 会被 RDP 拒绝（`ArgumentException 值不在预期的范围内`），子会话退回 100%。代码现对 <100 夹到 100 并写日志 `host 75% out of RDP range 100-500 -> clamped 100%`，不会抛异常中断。若未来系统出现低于 100% 的缩放（当前 Windows 不支持），需要在分辨率侧做等比例放大补偿而非 DPI 属性。
+  - `BuildTag` / `GuestKeyBuildTag` / `EXPECTED_HOST_BUILD` 升至 `f73-dpi`，`package.json` 0.5.28；`CHANGELOG`、两处本机插件安装目录同步。
+
 ## 未发布 · f72（2026-12-16 150% 机器截图实测：子会话仍按 100% DPI 排版，图标网格 75.5px vs 真实桌面 115px）
 
 - **虚拟桌面图标/任务栏仍比真实桌面小一圈、网格更密**（`tools/dsvd.cs` `DpiFix`，tag `f72-dpi`）：f71 已把 `DesktopScaleFactor/DeviceScaleFactor` 正确传给子会话（本机强制 150% 实验：子会话 2560×1600 下 GDI 比例 150%、Explorer 图标列距实测 115px，与真实 150% 桌面完全一致），但宿主端 `DpiFix.Scale` 在 150% 机器上算成了 1.0 → 传给子会话的缩放百分比是 100，而不是 150。根因：f69 为合并任务栏鲸鱼图标调用了 UIAutomation（`ResolveHostAumidFromTaskbar`），Windows 因此把进程提升为 `SYSTEM_DPI_AWARE`；之后 GDI 的 `DESKTOPHORZRES/HORZRES` 都返回 2560（比值 1.0），f66/f71 的「物理÷逻辑」早退成 100%，`GetDpiForSystem` 分支根本没机会执行。

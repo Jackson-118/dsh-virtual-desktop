@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f72-dpi";
+    const string GuestKeyBuildTag = "f73-dpi";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -1062,22 +1062,36 @@ static class P
         Set(ocx, "DesktopWidth", W);
         Set(ocx, "DesktopHeight", H);
 
-        // f71：把宿主 DPI 缩放同步给子会话（以前误设在 AdvancedSettings 上，属性不存在
-        // 每次都失败 → 子会话永远 100% 缩放，150% 屏幕图标比主屏小一圈/位置对不上）。
-        // IMsRdpExtendedSettings 的 DesktopScaleFactor/DeviceScaleFactor 必须在 Connect 前设置；
-        // 映射与 mstsc 一致：100→100/100，125→125/140，150/175→150/140，200+→200/180。
+        // f73：把宿主 DPI 缩放原样同步给子会话，通用任意 Windows 缩放档位。
+        // f71/f72 曾用分档映射（150/175→150、≥176→200），175% 会被降成 150%、225/250/300/350% 会被降成 200%；
+        // 实测 IMsRdpExtendedSettings.DesktopScaleFactor 接受 100–500 的任意整百分比（175/200/225/300/350 子会话
+        // GDI 均精确回报对应百分比），所以直接把宿主百分比发给子会话，不再分档。
+        // DeviceScaleFactor 只接受 100/140/180，取离宿主百分比最近的合法值（125→140、150→140、175→180、200+→180）。
+        // 小于 100% 不是 Windows 可设置的系统缩放（设置界面最低 100%，RDP 属性 75 会抛 ArgumentException）：
+        // 夹到 100 并记日志，绝不让异常影响后续其它属性/连接。
         try
         {
             int dpiPct = (int)Math.Round(DpiFix.Scale * 100.0);
             hostDpiPct = dpiPct;
-            uint dsf = dpiPct == 125 ? 125u : (dpiPct >= 140 && dpiPct <= 175 ? 150u : (dpiPct >= 176 ? 200u : 100u));
-            uint devSf = dpiPct == 125 || (dpiPct >= 140 && dpiPct <= 175) ? 140u : (dpiPct >= 176 ? 180u : 100u);
-            object vd = dsf;
-            ext.put_Property("DesktopScaleFactor", ref vd);
-            W_("ext.DesktopScaleFactor=" + dsf + " (host " + dpiPct + "%) -> " + ExtGet(ext, "DesktopScaleFactor"));
-            object vv = devSf;
-            ext.put_Property("DeviceScaleFactor", ref vv);
-            W_("ext.DeviceScaleFactor=" + devSf + " -> " + ExtGet(ext, "DeviceScaleFactor"));
+            int dsfInt = Math.Max(100, Math.Min(500, dpiPct));
+            uint dsf = (uint)dsfInt;
+            uint devSf = dpiPct <= 120 ? 100u : (dpiPct <= 160 ? 140u : 180u);
+            if (dsfInt != dpiPct)
+                W_("ext.DesktopScaleFactor host " + dpiPct + "% out of RDP range 100-500 -> clamped " + dsfInt + "%");
+            try
+            {
+                object vd = dsf;
+                ext.put_Property("DesktopScaleFactor", ref vd);
+                W_("ext.DesktopScaleFactor=" + dsf + " (host " + dpiPct + "%) -> " + ExtGet(ext, "DesktopScaleFactor"));
+            }
+            catch (Exception e) { W_("ext.DesktopScaleFactor=" + dsf + " failed " + e.GetType().Name + " " + e.Message); }
+            try
+            {
+                object vv = devSf;
+                ext.put_Property("DeviceScaleFactor", ref vv);
+                W_("ext.DeviceScaleFactor=" + devSf + " -> " + ExtGet(ext, "DeviceScaleFactor"));
+            }
+            catch (Exception e) { W_("ext.DeviceScaleFactor=" + devSf + " failed " + e.GetType().Name + " " + e.Message); }
         }
         catch (Exception e) { W_("ext scale factor failed " + e.GetType().Name + " " + e.Message); }
 

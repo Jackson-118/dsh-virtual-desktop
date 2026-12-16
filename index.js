@@ -70,7 +70,7 @@ const CREDWPF = join(here, 'tools', 'credwpf.exe')
 // f71：必须与 tools/dsvd.cs 的 GuestKeyBuildTag / guestkey.cs 的 BuildTag 一致。
 // DSH 卸载重装/热重载插件后旧 dsvd.exe 可能还活着（还是旧 guestkey / 旧弹窗守卫），
 // spawnHost 发现 status.json 里的 build 不是这个值，就先停旧宿主再起新版。
-const EXPECTED_HOST_BUILD = 'f72-dpi'
+const EXPECTED_HOST_BUILD = 'f73-dpi'
 
 const DEFAULT_SETTINGS = {
   width: 0,          // 0 = 跟随屏幕工作区
