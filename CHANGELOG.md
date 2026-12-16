@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f76（2026-12-16 小窗模式拖 DSH 右边框：缩小后小屏跟随右边框，但拉回原宽时小屏仍停在缩窄后的旧右缘位置）
+
+- **根因（f75 引入的回归）**：f75 在 `FollowOwnerMove()` / `CheckUi()` 的边界夹紧分支里，把 `ClampMini()` 后的临时位置写回了 `miniOwnerOffset`。DSH 右边框缩窄时小屏被推着左移（正确），但 `miniOwnerOffset` 也被永久改成窄窗右缘的相对偏移；再拉宽右边框时 `want = owner + 新 offset` 仍在窄位，所以小屏停在旧窄右缘，只有拖 DSH 顶栏移动窗口时才按这个新 offset 跟着走。
+- **修复（`tools/dsvd.cs`）**：把 `miniOwnerOffset` 明确为 **intended offset（用户原本想要的相对位置）**，与边界临时夹紧分离。`FollowOwnerMove()` 与 `CheckUi()` 只通过 `ClampMini()` 改变窗口显示位置，不再覆盖 offset；于是右边框缩窄时小屏仍逐帧贴住右边框左移，拉宽时 `want` 重新落入活动区后自动回到原位。新增 `CommitMiniDrag()`：用户在 `MiniOverlay` 上亲手拖动小屏松手时，才把新位置记为 intended offset（并同步 `MiniRect`/`lastOwnerRect`）；`ComputeMiniRect()`/`FinishMini()` 保留大窗缩回时的 intended offset，不因当时 DSH 较窄的临时夹紧而覆盖。
+- **实测**：隔离宿主冻结前端上报后，先把小屏放在宽窗右侧/中间，拉窄右边框 600px（小屏跟随到新右缘），再拉回 1280px，小屏自动回到原位（不需要拖顶栏）；窄窗下用鼠标真实拖动小屏到新位置后再拉宽，小屏留在用户新位置；拖动 DSH 顶栏时仍按新 intended offset 跟随。
+- `GuestKeyBuildTag` / `guestkey.cs BuildTag` / `EXPECTED_HOST_BUILD` 升至 `f76-restore`，`package.json` 0.5.31；`dsvd.exe`、`guestkey.exe` 已重编译并同步安装目录。
+
 ## 未发布 · f75（2026-12-16 小窗模式拖 DSH 右边框：缩小时小屏像被缩放/消失、拉大后活动区仍卡在旧窄宽，再拖顶栏才恢复）
 
 - **录屏逐帧（`屏幕录制 2026-12-16 173259.mp4`，1102 帧 / 30fps / 2558×1598）与源码取证**：小屏始终是 320×180 物理像素、内容没有真的缩放；`拉小 DSH 右边框` 时小屏停在旧的绝对位置，`ApplyMiniRegion` 按当前 DSH 客户区把它裁成细条直至完全看不见；`拖 DSH 顶栏` 触发 `FollowOwnerMove` → `RefreshAreaFromBase()`，用当前 owner 外框 `Intersect` 旧活动区，看起来“恢复成贴右缘的窄窗”；随后 `拉大右边框` 只有尺寸变化、`dx=dy=0`，`FollowOwnerMove` 直接 return，`MiniArea` 停在被 `Intersect` 裁出的旧窄宽，直到再拖一次顶栏才重新变宽。根因是宿主活动区更新依赖前端 resize 上报 + 只在 owner 移动时刷新，缩放档位只是让前端 CSS 上报与物理客户区不一致、放大了这条时序缺口（f70 的归一化只修了活动区初始/上报值，没修“上报没到/只 resize 不 move”的刷新链）。

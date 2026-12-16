@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f75-resize";
+    const string GuestKeyBuildTag = "f76-restore";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -565,6 +565,11 @@ static class P
     // instead of lagging / drifting (the "mini swings outside DSH" symptom).
     static Point miniOwnerOffset;
     static bool miniOffsetSet;
+    // f76: miniOwnerOffset = 用户“原本想要”的相对位置（intended offset）；
+    // 宿主为贴住缩窄后的 DSH 右边框所做的临时 ClampMini 不改它。
+    // 大窗缩回小屏时若按 intended offset 算出的位置被临时夹紧，
+    // 保留 offset 让右边框再拉宽时能自动回到原位；仅显式 reset/用户拖小屏才重写 offset。
+    static bool preserveIntendedOnFinishMini;
     // f25/C: 前端通过 /view 的 reset:true 显式给了一块小屏矩形（例如从设置里打开、
     // 或首次摆位）时，这一轮 EnterMini 必须尊重它，不能让「大窗缩回按 owner+偏移
     // 重算」这条新逻辑把它覆盖掉。置位后由 ComputeMiniRect 消费并清零。
@@ -2726,14 +2731,8 @@ static class P
                         // re-applies SetWindowPos (visible as jitter/inertia).
                         if (cr != want)
                         {
+                            // f76：兜底夹紧同样只改显示位置，不覆盖 intended offset。
                             MiniRect = cr;
-                            RECT ow;
-                            if (dshOwner != IntPtr.Zero && GetWindowRect(dshOwner, out ow))
-                            {
-                                miniOwnerOffset = new Point(cr.X - ow.L, cr.Y - ow.T);
-                                miniOffsetSet = true;
-                                lastOwnerRect = ow;
-                            }
                             SetWindowPos(form.Handle, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height, SWP_NOZORDER | SWP_NOACTIVATE);
                             if (overlay != null && overlay.Visible) overlay.Follow();
                         }
@@ -2810,6 +2809,30 @@ static class P
             lastOwnerRect = o;
         }
         if (overlay != null && overlay.Visible) overlay.Follow();
+    }
+
+    /// <summary>
+    /// f76：用户在 MiniOverlay 上亲手把小屏拖到新位置后，调用这里把该位置
+    /// 记为新的 intended offset。与宿主自动 Clamp 不同，这是用户明确意图，
+    /// 必须覆盖 miniOwnerOffset，否则后续移动 DSH 或用右边框拉宽时小屏会弹回旧位。
+    /// </summary>
+    public static void CommitMiniDrag()
+    {
+        try
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            if (Mode != "mini" || settingsHidden) return;
+            var mr = MiniScreenBounds();
+            if (mr.IsEmpty) return;
+            RECT o;
+            if (dshOwner == IntPtr.Zero || !GetWindowRect(dshOwner, out o)) return;
+            MiniRect = new Rectangle(mr.X, mr.Y, mr.Width, mr.Height);
+            miniOwnerOffset = new Point(mr.X - o.L, mr.Y - o.T);
+            miniOffsetSet = true;
+            lastOwnerRect = o;
+            W_("mini user drag offset=" + miniOwnerOffset + " rect=" + MiniRect);
+        }
+        catch { }
     }
 
     static bool IsAppWindow(IntPtr h)
@@ -3621,10 +3644,10 @@ static class P
             }
             var cr = ClampMini(want);
             MiniRect = cr;
-            // 缩小 DSH 时小屏被边框推着走：把夹紧后的新位置写回偏移，
-            // 否则下一次移动 DSH 它会弹回旧偏移（右侧留空 / 跳位）。
-            if (cr != want && miniOffsetSet)
-                miniOwnerOffset = new Point(cr.X - r.L, cr.Y - r.T);
+            // f76：这里的 cr != want 只是 DSH 右边框/屏幕边界的临时夹紧，
+            // 不能覆盖 miniOwnerOffset（用户原本想要的相对位置）。只移动窗口显示，
+            // 等右边框拉宽、want 重新落在活动区内，小屏会自动回到原位。
+            // 用户亲手拖动小屏时由 CommitMiniDrag() 更新 intended offset。
             SetWindowPos(form.Handle, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height, SWP_NOZORDER | SWP_NOACTIVATE);
             // DSH 被快速拖动时，小屏位置可能晚一帧。窗口 Region 跟 DSH 客户区求交，
             // 这一帧宁可被裁掉一条边，也绝不跑到 DSH 外面去。
@@ -3883,6 +3906,9 @@ static class P
                 // 这里直接 ClampMini 会被旧区域夹到错位。与 RestoreFromSettings（1076）同款：
                 // 先按「当前 owner 位移」刷新一次活动区，再夹边。
                 if (AreaBaseSet) RefreshAreaFromBase();
+                // f76：这次是按 intended offset 算出的位置，FinishMini 若因 DSH 变窄
+                // 而夹紧显示位置时不得把夹紧结果写回 offset。
+                preserveIntendedOnFinishMini = true;
                 return ClampMini(MiniRect);
             }
         }
@@ -4070,9 +4096,15 @@ static class P
         lastOwnerRect = ReadOwnerRect();
         if (lastOwnerRect.R != 0)
         {
-            miniOwnerOffset = new Point(MiniRect.X - lastOwnerRect.L, MiniRect.Y - lastOwnerRect.T);
-            miniOffsetSet = true;
+            // f76：大窗缩回时如果已经在用 intended offset，且刚才只是被临时夹紧，
+            // 不要用夹紧后的 MiniRect 覆盖 offset（否则下一次拉宽仍停在窄位）。
+            if (!preserveIntendedOnFinishMini || !miniOffsetSet)
+            {
+                miniOwnerOffset = new Point(MiniRect.X - lastOwnerRect.L, MiniRect.Y - lastOwnerRect.T);
+                miniOffsetSet = true;
+            }
         }
+        preserveIntendedOnFinishMini = false;
         if (PreparedHidden)
         {
             form.Opacity = 0.01;
@@ -7417,7 +7449,12 @@ class MiniOverlay : Form
         bool clicked = pressing;
         int which = hot;
         pressing = false;
-        if (dragging) { dragging = false; Capture = false; Cursor = Cursors.Default; return; }
+        if (dragging)
+        {
+            dragging = false; Capture = false; Cursor = Cursors.Default;
+            try { P.CommitMiniDrag(); } catch { }
+            return;
+        }
         if (clicked)
         {
             hot = Hit(e.Location);
