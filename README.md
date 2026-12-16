@@ -167,6 +167,7 @@
 
 - 仓库：<https://github.com/Jackson-118/dsh-virtual-desktop>
 - 问题反馈：<https://github.com/Jackson-118/dsh-virtual-desktop/issues>
+- 邮箱：<1917228985@qq.com>
 
 ## 声明
 
