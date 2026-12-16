@@ -48,6 +48,7 @@
     "tools/layout.cs",
     "locale/*.yml",
     "locale/*.json",
+    "docs/images/*.png",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

@@ -58,7 +58,11 @@
 4. 第一次会弹出登录框，输入一次 **Windows 账户密码**。验证通过后会写入 Windows 凭据管理器，之后自动连接。
 5. 连接成功后，DSH 对话区右下角会出现 320×180 的圆角小屏。
 
+![在设置中打开虚拟桌面，打开后关闭设置](docs/images/open-virtual-desktop.png)
+
 ## 界面与操作
+
+![顶栏圆点开关，以及在对话中使用虚拟桌面](docs/images/toggle-and-use.png)
 
 ### 小屏
 
