@@ -1,5 +1,16 @@
 # Changelog
 
+## 未发布 · f81（2026-12-16 DSH 0.3.0-rc.3 重装 0.5.35 后：虚拟桌面弹 CrossDeviceResume 系统报错框、guestkey 没启动、腾讯电脑管家托盘跑到子会话）
+
+- **现象**：用户更新 DSH 后从插件页重装失败（`ERR_PNPM_GIT_RESOLVE_FAILED: 'git' 不是内部或外部命令` / GitHub 超时），助手改为 `dsh plugin --profile desktop add @manbaout-08/dsh-virtual-desktop@0.5.35` 从 npm 装回。重新打开虚拟桌面后弹出标题为 `C:\WINDOWS\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe` 的「Windows 无法访问指定设备、路径或文件」系统框，同时主桌面腾讯电脑管家托盘图标消失、跑到子会话。
+- **根因**：子会话登录时 Windows 偶发/整场跳过全部用户级启动项（`UserInitMprLogonScript` / HKCU Run / Startup 快捷方式均不执行；实测 dsvd 里先试过 RDP `SecuredSettings.StartProgram` 也被 `ConnectToChildSession` 忽略）。`guestkey.exe` 因此没有启动，`DIALOGGUARD` 没人关 `CrossDeviceResume` 报错框，`STARTUPGUARD` 也没人拦托盘副本。另腾讯 `QQPCTray.exe` 是同用户跨会话单实例且有自我保护（`Process.Kill` 返回拒绝访问），子会话副本起来后会把主会话托盘挤掉且注销子会话也不会自己回来。
+- **修复（`tools/dsvd.cs`）**：
+  - **任务计划 RunEx 投放 guestkey**：宿主启动时用任务计划 COM 注册隐藏、无触发器的按需任务 `DSH-VirtualDesktop-GuestKey`（当前用户 InteractiveToken / LeastPrivilege，无需管理员），子会话出现后调用 `IRegisteredTask::RunEx(flags=4 TASK_RUN_USE_SESSION_ID, childSid)` 直接把 `guestkey.exe` 投进子会话；首次失败（会话还没就绪）每 1.5s 重试，直到 `guestkey.runtime.<sid>` 落盘，最多 5 次。彻底不再依赖会被跳过的 Run/Startup 启动项，原有启动项保留兜底。
+  - **主桌面腾讯托盘自愈**：宿主启动时记录 `QQPCTray.exe` 路径（运行进程优先、注册表卸载项兜底），子会话期间每 500ms 检查主会话是否还有 `QQPCTray`；缺失就在主会话重新启动它（4s 冷却），新实例会把子会话副本替掉，主桌面托盘恢复且子会话不再留托盘。
+- **不变**：`guestkey.cs`/`index.js`/`client.js` 未改；`EXPECTED_HOST_BUILD`/`GuestKeyBuildTag`/`BuildTag` 保持 `f80-multi`（避免 DSH 运行中已加载插件误判 build mismatch 重启宿主）；`package.json` 0.5.36；`dsvd.exe` 164,352 B（SHA256 前 12 位 `BBE045E8458E`），`guestkey.exe` 仍 48,128 B（`2ED44708B2B6`）。
+- **实测（真实子会话 53）**：`dsvd.exe --hidden` 连接子会话 53：`f81 guest launcher task registered: DSH-VirtualDesktop-GuestKey (ok)` → `RunEx sid=53 ok enginePid=9228` → `guestkey.log`：`DIALOGGUARD started sid=53`、`STARTUPGUARD started sid=53`、`guestkey build f80-multi`；宿主 `pre-kill CrossDeviceResume` 正常，guestkey 无 `DIALOGGUARD found`（无报错框残留）；`QQPCTray` 仅剩主会话 PID 18828（子会话副本 15780 已被替掉），主会话托盘 10s+ 稳定；`dsvd.log` 记 `main QQPCTray missing -> relaunched in host session`。测试子会话/测试 dsvd 已清理，主桌面 `QQPCTray` 已恢复。
+- **部署**：`tools/dsvd.exe` 同步到 `C:\Users\19172\.dsh\plugins\dsh-virtual-desktop\tools\` 与 `C:\Users\19172\.dsh\profiles\desktop\node_modules\@manbaout-08\dsh-virtual-desktop\tools\`；`package.json`/`CHANGELOG.md` 同步两处；未改动 `guestkey.exe`（仍 48,128 B / `2ED44708B2B6`）。已清理临时任务 `DSHTestCloseQQ`/`DSHTestGuest`、测试脚本与 `dsvd_test.exe`。
+
 ## 未发布 · f80（2026-12-16 5 只虚拟鼠标并行各做各的；只保留光标平滑移动+点击按下，去掉路线/圆环/火花等背景特效）
 
 - **需求**：用户要求多鼠标并发（每个鼠标各干各的），移动/拖动时不要画路线/轨迹线；随后进一步明确不要「爆炸」特效——点击后背景不许出现圆环、放射火花、中心闪光/柔光等，只要像主桌面鼠标那样移动到哪、点击时轻微按下即可；滚动不要箭头，光标周围不要光晕/光圈。

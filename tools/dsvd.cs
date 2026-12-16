@@ -813,6 +813,9 @@ static class P
         // 位置：凭据已就绪、窗口/子会话还没建立之后 —— 子会话一登录就会拉起它，
         // 所以复制必须早于 Run()（--probe 分支已在上面 return，不会误部署）。
         DeployGuestKey();
+        EnsureGuestLaunchTask();
+        SnapshotTencentTrayPath();
+        RestoreMainTencentTray();
 
         ApplyPriority();
         try { Run(); }
@@ -1454,6 +1457,7 @@ static class P
                 int mySid = Process.GetCurrentProcess().SessionId;
                 int killed = 0;
                 bool sidLogged = false;
+                int launchTick = 0, launchTries = 0, lastTrayCheck = 0;
                 while (Environment.TickCount - start < 90000)
                 {
                     try
@@ -1461,7 +1465,24 @@ static class P
                         uint cs;
                         if (WTSGetChildSessionId(out cs) && cs != 0 && (int)cs != mySid)
                         {
-                            if (!sidLogged) { sidLogged = true; W_("f74 host guard sees child sid=" + cs + " at +" + (Environment.TickCount - start) + "ms"); }
+                            if (!sidLogged)
+                            {
+                                sidLogged = true;
+                                W_("f74 host guard sees child sid=" + cs + " at +" + (Environment.TickCount - start) + "ms");
+                                // f81：不指望 Run/Startup 启动项（Windows 会整场跳过）；任务计划 RunEx 直接投进子会话。
+                                LaunchGuestKeyInSession((int)cs);
+                                launchTick = Environment.TickCount; launchTries = 1;
+                            }
+                            else if (launchTries > 0 && launchTries < 5 && Environment.TickCount - launchTick > 1500)
+                            {
+                                try
+                                {
+                                    string mk = Path.Combine(Dir, "guestkey.runtime." + cs);
+                                    if (File.Exists(mk)) launchTries = 0;
+                                    else { LaunchGuestKeyInSession((int)cs); launchTries++; launchTick = Environment.TickCount; }
+                                }
+                                catch { }
+                            }
                             var killLogged = new System.Collections.Generic.HashSet<int>();
                             uint level = 1; IntPtr pp; uint cnt;
                             if (WTSEnumerateProcessesEx(IntPtr.Zero, ref level, (int)cs, out pp, out cnt))
@@ -1515,6 +1536,11 @@ static class P
                         {
                             sidLogged = true;
                             W_("f74 host guard: no child sid after 10s, stop waiting");
+                        }
+                        if (sidLogged && unchecked((uint)(Environment.TickCount - lastTrayCheck)) > 500)
+                        {
+                            lastTrayCheck = Environment.TickCount;
+                            RestoreMainTencentTray();
                         }
                     }
                     catch { }
@@ -5443,6 +5469,171 @@ static class P
             catch (Exception le) { W_("logon script ensure failed: " + le.GetType().Name + ": " + le.Message); }
         }
         catch (Exception e) { W_("ensure startup shortcut failed " + e.GetType().Name + " " + e.Message); }
+    }
+
+    // ==================================================================
+    // f81：可靠拉起子会话 guestkey（不依赖会被 Windows 跳过的 Run/Startup 启动项）
+    // 实测部分子会话登录时 HKCU Run / 启动文件夹 / UserInitMprLogonScript 全都不执行，
+    // guestkey 不来 → CrossDeviceResume 报错框没人关、托盘副本没人拦。
+    // Windows 官方 child session 用法：用任务计划 COM 在本用户下注册一个按需任务，
+    // 再用 IRegisteredTask::RunEx(TASK_RUN_USE_SESSION_ID=4, 子会话ID) 把进程投进指定
+    // 子会话（普通权限即可，无需管理员）。任务无触发器、隐藏，只由宿主手动触发。
+    // ==================================================================
+    const string GuestLaunchTaskName = "DSH-VirtualDesktop-GuestKey";
+    static bool guestLaunchTaskReady;
+    static object ComGet(object o, string name)
+    {
+        return o.GetType().InvokeMember(name, System.Reflection.BindingFlags.GetProperty, null, o, null);
+    }
+    static void ComSet(object o, string name, object v)
+    {
+        o.GetType().InvokeMember(name, System.Reflection.BindingFlags.SetProperty, null, o, new object[] { v });
+    }
+    static void EnsureGuestLaunchTask()
+    {
+        if (guestLaunchTaskReady) return;
+        try
+        {
+            Type t = Type.GetTypeFromProgID("Schedule.Service");
+            if (t == null) { W_("f81 guest launcher: Schedule.Service unavailable"); return; }
+            object svc = Activator.CreateInstance(t);
+            t.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+            object root = t.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+            object td = t.InvokeMember("NewTask", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { 0 });
+            object reg = ComGet(td, "RegistrationInfo");
+            ComSet(reg, "Description", "DSH Virtual Desktop child-session input agent launcher (no triggers, RunEx only)");
+            object settings = ComGet(td, "Settings");
+            ComSet(settings, "Hidden", true);
+            ComSet(settings, "Enabled", true);
+            ComSet(settings, "AllowDemandStart", true);
+            ComSet(settings, "MultipleInstances", 2);   // IgnoreNew：重复触发不叠进程
+            ComSet(settings, "ExecutionTimeLimit", "PT0S");
+            object principal = ComGet(td, "Principal");
+            ComSet(principal, "LogonType", 3);          // InteractiveToken
+            ComSet(principal, "RunLevel", 0);           // LeastPrivilege
+            object actions = ComGet(td, "Actions");
+            object act = actions.GetType().InvokeMember("Create", System.Reflection.BindingFlags.InvokeMethod, null, actions, new object[] { 0 });
+            ComSet(act, "Path", DeployedGuestKey);
+            ComSet(act, "Arguments", "");
+            ComSet(act, "WorkingDirectory", DeployDir);
+            // flags=6 CREATE_OR_UPDATE；logonType=3 INTERACTIVE_TOKEN（仅当前登录用户可跑）
+            object task = root.GetType().InvokeMember("RegisterTaskDefinition", System.Reflection.BindingFlags.InvokeMethod, null, root,
+                new object[] { GuestLaunchTaskName, td, 6, null, null, 3 });
+            guestLaunchTaskReady = task != null;
+            W_("f81 guest launcher task registered: " + GuestLaunchTaskName + (guestLaunchTaskReady ? " (ok)" : " (null)"));
+        }
+        catch (Exception e)
+        {
+            W_("f81 guest launcher task register failed " + e.GetType().Name + ": " + e.Message);
+        }
+    }
+    static void LaunchGuestKeyInSession(int sid)
+    {
+        try
+        {
+            if (!guestLaunchTaskReady) { W_("f81 launcher RunEx skipped sid=" + sid + ": task not ready"); return; }
+            Type t = Type.GetTypeFromProgID("Schedule.Service");
+            object svc = Activator.CreateInstance(t);
+            t.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+            object root = t.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+            object task = root.GetType().InvokeMember("GetTask", System.Reflection.BindingFlags.InvokeMethod, null, root, new object[] { GuestLaunchTaskName });
+            object running = task.GetType().InvokeMember("RunEx", System.Reflection.BindingFlags.InvokeMethod, null, task,
+                new object[] { "", 4, sid, null });   // flags=4 TASK_RUN_USE_SESSION_ID
+            int pid = 0;
+            try { object eng = ComGet(running, "EnginePID"); if (eng != null) pid = Convert.ToInt32(eng); } catch { }
+            W_("f81 launcher RunEx ok sid=" + sid + (pid > 0 ? " enginePid=" + pid : ""));
+        }
+        catch (Exception e)
+        {
+            W_("f81 launcher RunEx sid=" + sid + " failed " + e.GetType().Name + ": " + e.Message);
+        }
+    }
+
+    // f81：腾讯电脑管家 QQPCTray 是同用户跨会话单实例，子会话里被服务拉起一份后
+    // 会把主会话托盘挤掉（用户看到主桌面图标消失），而且它有自我保护杀不掉。
+    // 解法：宿主（主会话）发现主会话 QQPCTray 没了就重新启动它——新起的实例会把
+    // 子会话里的副本替掉，主桌面托盘恢复，子会话不再残留托盘。只针对 QQPCTray.exe。
+    static string tencentTrayPath;
+    static int lastTencentRespawnTick;
+    static void TryFindTencentTrayInUninstall(Microsoft.Win32.RegistryKey root)
+    {
+        if (root == null || !string.IsNullOrEmpty(tencentTrayPath)) return;
+        try
+        {
+            foreach (var name in root.GetSubKeyNames())
+            {
+                try
+                {
+                    using (var k = root.OpenSubKey(name))
+                    {
+                        if (k == null) continue;
+                        string dn = k.GetValue("DisplayName") as string;
+                        string icon = k.GetValue("DisplayIcon") as string;
+                        if (string.IsNullOrEmpty(icon)) continue;
+                        if ((dn == null || dn.IndexOf("电脑管家", StringComparison.Ordinal) < 0)
+                            && icon.IndexOf("QQPCTray", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        string p = icon.Trim();
+                        int comma = p.LastIndexOf(',');
+                        if (comma > 0) p = p.Substring(0, comma);
+                        p = p.Trim().Trim('"');
+                        if (p.EndsWith("QQPCTray.exe", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+                        {
+                            tencentTrayPath = p;
+                            return;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+    static void SnapshotTencentTrayPath()
+    {
+        if (!string.IsNullOrEmpty(tencentTrayPath) && File.Exists(tencentTrayPath)) return;
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("QQPCTray"))
+            {
+                try
+                {
+                    string f = p.MainModule.FileName;
+                    if (!string.IsNullOrEmpty(f) && File.Exists(f)) { tencentTrayPath = f; return; }
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+        }
+        catch { }
+        try { using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) TryFindTencentTrayInUninstall(k); } catch { }
+        if (string.IsNullOrEmpty(tencentTrayPath))
+        { try { using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")) TryFindTencentTrayInUninstall(k); } catch { } }
+    }
+    static void RestoreMainTencentTray()
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(tencentTrayPath) || !File.Exists(tencentTrayPath))
+            {
+                SnapshotTencentTrayPath();
+                if (string.IsNullOrEmpty(tencentTrayPath) || !File.Exists(tencentTrayPath)) return;
+            }
+            int mySid = Process.GetCurrentProcess().SessionId;
+            foreach (var p in Process.GetProcessesByName("QQPCTray"))
+            {
+                try { if (p.SessionId == mySid) return; }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            if (unchecked((uint)(Environment.TickCount - lastTencentRespawnTick)) < 4000) return;
+            lastTencentRespawnTick = Environment.TickCount;
+            var psi = new ProcessStartInfo(tencentTrayPath);
+            psi.WorkingDirectory = Path.GetDirectoryName(tencentTrayPath);
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+            W_("f81 main QQPCTray missing -> relaunched in host session");
+        }
+        catch (Exception e) { W_("f81 main QQPCTray relaunch failed " + e.GetType().Name + ": " + e.Message); }
     }
 
     static void DeployGuestKey()
