@@ -33,7 +33,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f73-dpi";
+    const string BuildTag = "f74-dialog";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -1224,7 +1224,26 @@ static class GuestKey
         {
             try
             {
-                Thread.Sleep(300);
+                Thread.Sleep(100);   // f74：300ms -> 100ms，弹框露脸时间压到 0.1s 内
+                // f74：每 100ms 顺手清掉本会话的 CrossDeviceResume 进程（不等它弹框/失败；
+                // 它会在登录期间被 sihost 再次拉起，进程存在就结束，配合关窗双保险）。
+                try
+                {
+                    int mySidG = Process.GetCurrentProcess().SessionId;
+                    foreach (var gp in Process.GetProcessesByName("CrossDeviceResume"))
+                    {
+                        try
+                        {
+                            if (gp.SessionId != mySidG) continue;
+                            int gpid = gp.Id;
+                            gp.Kill();
+                            Log("DIALOGGUARD periodic pre-kill CrossDeviceResume pid=" + gpid);
+                        }
+                        catch { }
+                        finally { try { gp.Dispose(); } catch { } }
+                    }
+                }
+                catch { }
                 var alive = new HashSet<IntPtr>();
                 EnumWindows((h, l) =>
                 {
@@ -1243,7 +1262,7 @@ static class GuestKey
                             return true;
                         }
                         int age = now - first;
-                        if (age > 400 && !clicked.Contains(h))
+                        if (age > 120 && !clicked.Contains(h))
                         {
                             clicked.Add(h);
                             IntPtr btn = FindOkButton(h);
@@ -1253,7 +1272,7 @@ static class GuestKey
                                 PostMessage(btn, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
                             }
                         }
-                        if (age > 1500)
+                        if (age > 600)
                         {
                             seen[h] = now + 30000;   // 退避，30s 后再试
                             uint pid;
@@ -1424,6 +1443,9 @@ static class GuestKey
         using (var mutex = new Mutex(true, "Local\\dsvd_guestkey", out created))
         {
             if (!created) { Log("already running session " + me); return; }
+            // f74：拿到单实例锁后**第一件事**起弹窗守卫，把日志/标记/DPI 落盘放到后面，
+            // 尽可能早几十毫秒进入 100ms 轮询。
+            StartDesktopDialogGuard();
             Log("start session " + me + " console " + console);
             WriteRuntimeMarker(me); // f71：先落运行标记，宿主据此识别「这间子会话跑的是哪版」
             WriteSessionDpi((int)me); // f72：把子里真实 DPI 写盘，供宿主核对图标网格是否 1:1
@@ -1434,7 +1456,6 @@ static class GuestKey
             // f63/图标重建兜底：版本戳 f63-edge；命令清单仍不变，FIXEDGE 扫描后加
             // 「用户桌面无 Edge .lnk 时从 Start Menu 母本重建」分支（需重登一次生效）。
             Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
-            StartDesktopDialogGuard();  // f66/f71：最优先起弹窗守卫（登录后第一秒就挡住系统报错框）
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             StartEdgeLaunchGuardPoll(); // f64：非管理员可用的默认 profile Edge 轮询拦截（开始菜单固定项/任意启动路径）
             while (true)

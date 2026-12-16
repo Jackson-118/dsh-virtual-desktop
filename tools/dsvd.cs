@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f73-dpi";
+    const string GuestKeyBuildTag = "f74-dialog";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -500,6 +500,27 @@ static class P
     static extern bool CredRead(string target, uint type, uint flags, out IntPtr cred);
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr cred);
     [DllImport("wtsapi32.dll")] static extern bool WTSGetChildSessionId(out uint id);
+
+    // f74：WTSEnumerateProcessesEx 只枚举指定会话，单次 <1ms，比 Process.GetProcessesByName
+    // 全表扫描轻得多，可以 15ms 轮一次，把 CrossDeviceResume 的存活时间压到 1~2 帧内。
+    [StructLayout(LayoutKind.Sequential)]
+    struct WTS_PROCESS_INFO_EX
+    {
+        public int SessionId;
+        public int ProcessId;
+        public IntPtr pProcessName;
+        public IntPtr pUserSid;
+        public int NumberOfThreads;
+        public int HandleCount;
+        public int PagefileUsage;
+        public int WorkingSetSize;
+        public int PeakWorkingSetSize;
+        public long UserTime;
+        public long KernelTime;
+    }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "WTSEnumerateProcessesExW")]
+    static extern bool WTSEnumerateProcessesEx(IntPtr hServer, ref uint pLevel, int SessionId, out IntPtr ppProcessInfo, out uint pCount);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr pMemory);
     // f70：旧版 guestkey 正在子会话里跑（文件被锁无法覆盖）时，结束那个子会话，
     // 下次 ConnectToChildSession 会拉起新会话并让 Startup 快捷方式启动新版 guestkey。
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern IntPtr WTSOpenServer(string name);
@@ -1110,6 +1131,7 @@ static class P
         try { ext.put_Property("EnableZoom", ref t); W_("enableZoom ok"); } catch (Exception e) { W_("enableZoom failed " + e.Message); }
         W_("child=" + SafeGet(ext, "ConnectToChildSession") + " fb=" + SafeGet(ext, "EnableFrameBufferRedirection"));
 
+        StartEarlyCrossDeviceGuard();
         try
         {
             ocx.GetType().InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, ocx, null);
@@ -1396,6 +1418,102 @@ static class P
         }
         catch { }
         ReleaseHeldKeys();   // existing WINUP/ALTUP + latch clear
+    }
+
+    // f74：在子会话登录的十几秒空窗里，由宿主（session 1，同一用户）抢先盯住
+    // CrossDeviceResume.exe。实测 Windows 会在 explorer 启动后约 1s 由 sihost.exe 拉起
+    // 它，而用户级启动项（Startup 快捷方式 / HKCU Run / RDP StartProgram）会被系统
+    // 延迟 10~20s 才执行 —— 这期间如果该进程在子会话里初始化失败/弹报错框，guestkey
+    // 还没启动，没人关。dsvd 在 Connect 前就起一个 40ms 轮询线程，只要 WTS 报告了
+    // 子会话 ID，发现该会话里的 CrossDeviceResume 立即结束（同用户同会话，无需管理员），
+    // 把「弹框」掐在进程阶段；guestkey 启动后由 DIALOGGUARD 继续兜底。
+    static bool earlyGuardRunning;
+    static void StartEarlyCrossDeviceGuard()
+    {
+        if (earlyGuardRunning) return;
+        earlyGuardRunning = true;
+        try
+        {
+            var t = new Thread(() =>
+            {
+                int start = Environment.TickCount;
+                int mySid = Process.GetCurrentProcess().SessionId;
+                int killed = 0;
+                bool sidLogged = false;
+                while (Environment.TickCount - start < 90000)
+                {
+                    try
+                    {
+                        uint cs;
+                        if (WTSGetChildSessionId(out cs) && cs != 0 && (int)cs != mySid)
+                        {
+                            if (!sidLogged) { sidLogged = true; W_("f74 host guard sees child sid=" + cs + " at +" + (Environment.TickCount - start) + "ms"); }
+                            var killLogged = new System.Collections.Generic.HashSet<int>();
+                            uint level = 1; IntPtr pp; uint cnt;
+                            if (WTSEnumerateProcessesEx(IntPtr.Zero, ref level, (int)cs, out pp, out cnt))
+                            {
+                                try
+                                {
+                                    int sz = Marshal.SizeOf(typeof(WTS_PROCESS_INFO_EX));
+                                    for (int i = 0; i < (int)cnt; i++)
+                                    {
+                                        var info = (WTS_PROCESS_INFO_EX)Marshal.PtrToStructure(IntPtr.Add(pp, i * sz), typeof(WTS_PROCESS_INFO_EX));
+                                        string nm = null;
+                                        try { nm = Marshal.PtrToStringUni(info.pProcessName); } catch { }
+                                        if (string.IsNullOrEmpty(nm) || !string.Equals(nm, "CrossDeviceResume.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                                        int pid = info.ProcessId;
+                                        int age = -1;
+                                        bool firstLog = killLogged.Add(pid);
+                                        try
+                                        {
+                                            using (var p = Process.GetProcessById(pid))
+                                            {
+                                                if (firstLog) { try { age = (int)(DateTime.Now - p.StartTime).TotalMilliseconds; } catch { } }
+                                                if (!p.HasExited)
+                                                {
+                                                    p.Kill();
+                                                    try { p.WaitForExit(20); } catch { }
+                                                }
+                                            }
+                                        }
+                                        catch { }
+                                        if (firstLog)
+                                        {
+                                            killed++;
+                                            W_("f74 host guard pre-kill CrossDeviceResume pid=" + pid + " sid=" + cs + " age=" + age + "ms (killed=" + killed + ")");
+                                        }
+                                    }
+                                }
+                                finally { try { WTSFreeMemory(pp); } catch { } }
+                            }
+                            // guestkey 已启动后再守一段就退出，别一直轮询
+                            if (Environment.TickCount - start > 5000 && (killed > 0 || Environment.TickCount - start > 10000))
+                            {
+                                try
+                                {
+                                    string mk = Path.Combine(Dir, "guestkey.runtime." + cs);
+                                    if (File.Exists(mk) && Environment.TickCount - start > (killed > 0 ? 12000 : 10000)) break;
+                                }
+                                catch { }
+                            }
+                        }
+                        else if (Environment.TickCount - start > 10000 && !sidLogged)
+                        {
+                            sidLogged = true;
+                            W_("f74 host guard: no child sid after 10s, stop waiting");
+                        }
+                    }
+                    catch { }
+                    Thread.Sleep(15);
+                }
+                earlyGuardRunning = false;
+            });
+            t.IsBackground = true;
+            t.Name = "host-crossdevice-guard";
+            t.Start();
+            W_("f74 host guard started");
+        }
+        catch (Exception e) { earlyGuardRunning = false; W_("f74 host guard start failed " + e.GetType().Name + " " + e.Message); }
     }
 
     static void ApplyAdvanced(object adv)
@@ -4975,6 +5093,53 @@ static class P
             }
             catch (Exception e1) { err = e1.GetType().Name + ": " + e1.Message; }
             W_("startup shortcut ensured: " + lnk + " -> " + DeployedGuestKey + (ok ? " (ok)" : (" (FAILED " + err + ")")));
+            // f74：同时写 HKCU Run 项。实测 Run 项比 Startup 文件夹早约 2s 启动（仍受系统
+            // 启动延迟影响，但更早），且 Startup 文件夹被清理/禁用时仍能拉起 guestkey；
+            // 原 Startup 快捷方式保留兜底。guestkey 自带单实例互斥，两个入口不会重复跑。
+            bool runOk = false;
+            try
+            {
+                using (var rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", true))
+                {
+                    if (rk != null)
+                    {
+                        rk.SetValue("DSHVirtualDesktopGuestKey", "\"" + DeployedGuestKey + "\"", Microsoft.Win32.RegistryValueKind.String);
+                        runOk = true;
+                    }
+                }
+            }
+            catch (Exception re) { W_("run key ensure failed: " + re.GetType().Name + ": " + re.Message); }
+            W_("run key ensured: DSHVirtualDesktopGuestKey -> " + DeployedGuestKey + (runOk ? " (ok)" : " (FAILED)"));
+            // f74：HKCU\Environment\UserInitMprLogonScript 是实测最早的用户级登录入口
+            // （userinit 在 Explorer 启动同一瞬间拉起，比 Run 键早 6~20s）。实测直接填
+            // guestkey.exe 路径时 userinit 不阻塞、Explorer 正常启动，guestkey 的
+            // DIALOGGUARD 在 CrossDeviceResume 出现后约 0.1s 就绪，可在它失败弹框时
+            // 立刻关掉。只在原有值为空（或本来就是 guestkey）时写入，不覆盖用户已有登录脚本。
+            try
+            {
+                using (var ek = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Environment", true))
+                {
+                    if (ek != null)
+                    {
+                        string cur = ek.GetValue("UserInitMprLogonScript") as string;
+                        if (string.IsNullOrEmpty(cur))
+                        {
+                            ek.SetValue("UserInitMprLogonScript", DeployedGuestKey, Microsoft.Win32.RegistryValueKind.String);
+                            W_("logon script ensured: UserInitMprLogonScript -> " + DeployedGuestKey + " (ok)");
+                        }
+                        else if (cur.IndexOf("guestkey.exe", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            ek.SetValue("UserInitMprLogonScript", DeployedGuestKey, Microsoft.Win32.RegistryValueKind.String);
+                            W_("logon script ensured: UserInitMprLogonScript -> " + DeployedGuestKey + " (refreshed)");
+                        }
+                        else
+                        {
+                            W_("logon script occupied, keep existing: " + cur);
+                        }
+                    }
+                }
+            }
+            catch (Exception le) { W_("logon script ensure failed: " + le.GetType().Name + ": " + le.Message); }
         }
         catch (Exception e) { W_("ensure startup shortcut failed " + e.GetType().Name + " " + e.Message); }
     }

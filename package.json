@@ -1,6 +1,6 @@
 {
   "name": "@manbaout-08/dsh-virtual-desktop",
-  "version": "0.5.28",
+  "version": "0.5.29",
   "description": "在 DSH 里开一块真正的 Windows 第二桌面：同一台电脑、同一套软件，画面和键鼠都隔离在子会话里。",
   "type": "module",
   "main": "index.js",
