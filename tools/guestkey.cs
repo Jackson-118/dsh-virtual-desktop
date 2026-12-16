@@ -33,7 +33,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f71-dpi";
+    const string BuildTag = "f72-dpi";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -54,7 +54,30 @@ static class GuestKey
         catch { }
     }
 
+    /// <summary>f72：子里实际生效的 DPI 自检（%TEMP%\vd\guestkey.dpi.&lt;sid&gt;）。
+    /// guestkey 不碰 UIAutomation，保持 DPI-unaware，GDI 的 DESKTOPHORZRES/HORZRES
+    /// 比值就是子会话真实缩放：150% 子会话 = 2560/1707 → pct=150。宿主连上后读它核对。</summary>
+    static void WriteSessionDpi(int sid)
+    {
+        try
+        {
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            if (hdc == IntPtr.Zero) return;
+            int pw = GetDeviceCaps(hdc, 118), lw = GetDeviceCaps(hdc, 8);
+            int ph = GetDeviceCaps(hdc, 117), lh = GetDeviceCaps(hdc, 10);
+            ReleaseDC(IntPtr.Zero, hdc);
+            if (pw <= 0 || lw <= 0) return;
+            int pct = (int)Math.Round(pw * 100.0 / lw);
+            File.WriteAllText(Path.Combine(Dir, "guestkey.dpi." + sid),
+                "pct=" + pct + " logical=" + lw + "x" + lh + " phys=" + pw + "x" + ph);
+        }
+        catch { }
+    }
+
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
@@ -1403,6 +1426,7 @@ static class GuestKey
             if (!created) { Log("already running session " + me); return; }
             Log("start session " + me + " console " + console);
             WriteRuntimeMarker(me); // f71：先落运行标记，宿主据此识别「这间子会话跑的是哪版」
+            WriteSessionDpi((int)me); // f72：把子里真实 DPI 写盘，供宿主核对图标网格是否 1:1
             // f59/问题C：EDGE 加入命令清单（版本戳 f59-edge，子会话需重登一次生效）。
             // f60/点图标：FIXEDGE 入清单（版本戳 f60-edge，同样需重登一次生效）。
             // f61/公共桌面兜底：版本戳 f61-edge；管道命令清单不变，额外起 WMI 事件守卫。

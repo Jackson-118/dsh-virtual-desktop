@@ -30,16 +30,23 @@ public interface IMsRdpExtendedSettings
 }
 
 /// <summary>
-/// f65：本进程刻意不声明 DPI 感知（f53 设计约定，全仓无 SetProcessDPIAware）。
-/// 在 125%/150% 缩放的显示器上，WinForms 坐标（Bounds / RectangleToScreen /
-/// Screen.WorkingArea）是逻辑像素（虚拟化），而 DWM 的 DWMWA_EXTENDED_FRAME_BOUNDS
-/// 和 GDI CopyFromScreen 返回/使用的是物理像素。两者混用会让快照动画在非 100%
-/// 缩放屏上飞错位置并被二次放大、底图错位放大成巨型文字。
-/// 统一在这里换算：物理 = 逻辑 × Scale。100% 缩放（或旧系统取不到 DPI）时 Scale=1。
+/// f72：本进程在 Main 里调用过 UIAutomation（f69 ResolveHostAumidFromTaskbar）后，
+/// Windows 会把进程提升为 SYSTEM_DPI_AWARE。此时 150% 屏幕上：
+///   · GDI DESKTOPHORZRES 与 HORZRES 都是 2560 → 物理/逻辑比值恒为 1.0（f66 的 GDI 方案失效）；
+///   · Screen.PrimaryScreen.Bounds 也直接是物理 2560×1600；
+///   · 只有 GetDpiForSystem（SysAWARE 进程返回真实系统 DPI 144，已实测）或
+///     PMv2 线程上的 GetDpiForSystem/GetDpiForMonitor 才是可靠缩放比。
+/// f71 因为 GDI 早退 1.0，把 150% 机器误判成 100%，子会话按 100% 排版，图标比主桌面小一圈。
+/// 现在多源探测取最大值：PMv2 探测线程 > 当前进程 GetDpiForSystem > GDI 物理/逻辑比值 > 注册表；
+/// 物理 = 逻辑 × Scale，100% 时 Scale=1。
 /// </summary>
 static class DpiFix
 {
     [DllImport("user32.dll")] static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr hmon, int dpiType, out uint dpiX, out uint dpiY);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
@@ -80,17 +87,54 @@ static class DpiFix
             try { return (int)Math.Round(Screen.PrimaryScreen.Bounds.Height * Scale); } catch { return 0; }
         }
     }
+    /// <summary>f72：在一条临时 PMv2（PerMonitorV2）线程上问系统真实 DPI。
+    /// 不受调用进程被 UIAutomation 提升为 SYSTEM_DPI_AWARE 的影响：
+    /// 在 150% 子会话里实测 PMv2 线程 GetDpiForSystem/GetDpiForMonitor 均返回 144。</summary>
+    static uint ProbeThreadSystemDpi()
+    {
+        uint found = 0;
+        try
+        {
+            var th = new Thread(() =>
+            {
+                try
+                {
+                    IntPtr prev = SetThreadDpiAwarenessContext(new IntPtr(-4));
+                    try
+                    {
+                        uint d = GetDpiForSystem();
+                        if (d >= 48 && d <= 960) found = d;
+                        if (found == 0 || found == 96)
+                        {
+                            try
+                            {
+                                IntPtr mon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, 1);
+                                uint dx, dy;
+                                if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 48 && dx <= 960) found = dx;
+                            }
+                            catch { }
+                        }
+                    }
+                    finally { try { SetThreadDpiAwarenessContext(prev); } catch { } }
+                }
+                catch { }
+            });
+            th.IsBackground = true;
+            th.Start();
+            th.Join(800);
+        }
+        catch { }
+        return found;
+    }
     static void Ensure()
     {
         if (probed) return;
         probed = true;
-        // f66：主路径改为「物理桌面宽 ÷ 逻辑桌面宽」。
-        // f65 把 GetDpiForSystem() 当主探测，但本进程刻意 DPI-unaware（f53），Windows 对它
-        // 做 DPI 虚拟化 → 150% 机器实测 GetDpiForSystem() 仍返回 96（日志铁证
-        // "f65 dpi scale=1 src=GetDpiForSystem:96"），主探测形同虚设，只剩 VisibleFrame
-        // 自校准 1.466 兜底（非精确 1.5，且第一次动画前抓屏/取框都在用错比例）。
-        // 不依赖 DPI awareness 的可靠办法：GDI 的 DESKTOPHORZRES 是物理像素（不虚拟化），
-        // HORZRES 是本进程看到的逻辑像素，两者之比即系统缩放（150%: 2560/1707 ≈ 1.4997）。
+        // f72：多源探测，取最大可信值。历史教训：
+        //  · f65 进程 unaware：GetDpiForSystem=96 不可用，GDI phys/logical=2560/1707≈1.5 可用；
+        //  · f69 加入 UIA 找任务栏 AUMID 后进程变 SYSTEM_DPI_AWARE：GDI 变成 2560/2560=1.0，
+        //    f71 被这个 1.0 早退骗过，150% 机器全按 100% 同步给子会话（图标小一圈的根因）。
+        int gdiPhysW = 0, gdiPhysH = 0, gdiLogW = 0;
         try
         {
             IntPtr hdc = GetDC(IntPtr.Zero);
@@ -98,40 +142,58 @@ static class DpiFix
             {
                 try
                 {
-                    int pw = GetDeviceCaps(hdc, DESKTOPHORZRES);
-                    int ph = GetDeviceCaps(hdc, DESKTOPVERTRES);
-                    int logW = GetDeviceCaps(hdc, HORZRES);
-                    if (pw > 0 && logW > 0)
-                    {
-                        physW = pw; physH = ph > 0 ? ph : 0;
-                        double s = pw / (double)logW;
-                        if (s >= 0.99 && s <= 4.0)
-                        {
-                            if (Math.Abs(s - 1.0) <= 0.004) { scale = 1.0; source = "gdi:100%(" + pw + "/" + logW + ")"; return; }
-                            scale = Math.Round(s, 4);
-                            source = "gdi:phys/logical(" + pw + "/" + logW + ")";
-                            return;
-                        }
-                    }
+                    gdiPhysW = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    gdiPhysH = GetDeviceCaps(hdc, DESKTOPVERTRES);
+                    gdiLogW = GetDeviceCaps(hdc, HORZRES);
                 }
                 finally { ReleaseDC(IntPtr.Zero, hdc); }
             }
         }
         catch { }
-        // 兜底 1：Win10 1607+ 的 GetDpiForSystem()（在能拿到正确 DPI 的进程里仍有效）
+        if (gdiPhysW > 0) { physW = gdiPhysW; physH = gdiPhysH > 0 ? gdiPhysH : 0; }
+
+        double best = 0;
+        string bestSrc = "";
+        // 1) PMv2 临时线程：任何进程 DPI 感知状态下都能返回真实系统 DPI
         try
         {
-            uint d = GetDpiForSystem();
-            if (d >= 48 && d <= 960 && d != 96)
+            uint td = ProbeThreadSystemDpi();
+            if (td >= 48 && td <= 960 && td != 96)
             {
-                scale = d / 96.0;
-                source = "GetDpiForSystem:" + d;
-                return;
+                best = td / 96.0;
+                bestSrc = "pmv2:" + td;
+            }
+            else if (td == 96) { best = 1.0; bestSrc = "pmv2:96"; }
+        }
+        catch { }
+        // 2) 当前进程 GetDpiForSystem（系统 DPI 感知进程在 150% 下实测返回 144）
+        try
+        {
+            uint cd = GetDpiForSystem();
+            if (cd >= 48 && cd <= 960)
+            {
+                double s = cd / 96.0;
+                if (s > best + 0.004) { best = s; bestSrc = "GetDpiForSystem:" + cd; }
             }
         }
         catch { }
-        // 兜底 2：旧系统 → 读 HKCU\Control Panel\Desktop\LogPixels
-        // （125%=120, 150%=144, 175%=168, 200%=192），再不行按 1.0 处理（100% 布局）。
+        // 3) GDI 物理/逻辑（仅当进程 unaware 且比值明显 >1 时可信；system-aware 时恒为 1.0）
+        if (gdiPhysW > 0 && gdiLogW > 0)
+        {
+            double s = gdiPhysW / (double)gdiLogW;
+            if (s >= 1.05 && s <= 4.0 && s > best + 0.004)
+            {
+                best = Math.Round(s, 4);
+                bestSrc = "gdi:phys/logical(" + gdiPhysW + "/" + gdiLogW + ")";
+            }
+        }
+        if (best >= 0.99 && best <= 4.0)
+        {
+            scale = Math.Round(best, 4);
+            source = bestSrc;
+            return;
+        }
+        // 4) 旧系统兜底：HKCU\Control Panel\Desktop\LogPixels（125%=120, 150%=144...）
         try
         {
             object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "LogPixels", null);
@@ -263,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f71-dpi";
+    const string GuestKeyBuildTag = "f72-dpi";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -810,6 +872,8 @@ static class P
     }
 
     // ---------------- 宿主 ----------------
+    static bool childDpiLogged;
+    static int hostDpiPct = 100;
     static void Run()
     {
         // 关键：子会话桌面始终用「宿主物理整屏分辨率 + 宿主 DPI 缩放」，
@@ -1005,6 +1069,7 @@ static class P
         try
         {
             int dpiPct = (int)Math.Round(DpiFix.Scale * 100.0);
+            hostDpiPct = dpiPct;
             uint dsf = dpiPct == 125 ? 125u : (dpiPct >= 140 && dpiPct <= 175 ? 150u : (dpiPct >= 176 ? 200u : 100u));
             uint devSf = dpiPct == 125 || (dpiPct >= 140 && dpiPct <= 175) ? 140u : (dpiPct >= 176 ? 180u : 100u);
             object vd = dsf;
@@ -1442,12 +1507,34 @@ static class P
         if (state == 1 && RdpState != 1)
         {
             rdpOneSince = DateTime.Now; // f34 fix 2: 连接建立时刻（抖动重置）
+            childDpiLogged = false;     // f72：每次重连后重新核对子会话真实 DPI
             // f60/点图标：连接建立（含用户重登子会话）→ 排队一次快捷方式修正。
             // 真正入队要等 PING 确认管道活着（见 InstallKeyHook 的 ping.Tick），
             // 避免刚连上时 guestkey 尚未起来、命令写进黑洞后丢失。
             edgeShortcutFixPending = true;
         }
         RdpState = state; // f34 fix: 供 RestoreFromSettings 恢复门判定 RDP 就绪状态
+        // f72：子会话 guestkey 上报真实 DPI（guestkey.dpi.<sid>，启动后数秒出现），
+        // 与宿主期望百分比核对一次并落日志：OK 1:1 = 图标网格和真实桌面一致。
+        if (state == 1 && !childDpiLogged)
+        {
+            try
+            {
+                uint cs;
+                if (WTSGetChildSessionId(out cs))
+                {
+                    string dp = Path.Combine(Dir, "guestkey.dpi." + cs);
+                    if (File.Exists(dp))
+                    {
+                        childDpiLogged = true;
+                        string txt = File.ReadAllText(dp, Encoding.UTF8).Trim();
+                        bool match = txt.StartsWith("pct=" + hostDpiPct + " ", StringComparison.Ordinal);
+                        W_("child session dpi: " + txt + " (host pct=" + hostDpiPct + ") " + (match ? "OK 1:1" : "MISMATCH"));
+                    }
+                }
+            }
+            catch { }
+        }
         // f52/B1：连接建立后一次性 dump ax 的全部子窗口(class+rect)，确认鼠标真正落在哪个子窗口上。
         if (state == 1 && !dumpedChildren) { dumpedChildren = true; DumpAxChildren(); }
         string s = "state=" + state;

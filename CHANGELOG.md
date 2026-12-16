@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f72（2026-12-16 150% 机器截图实测：子会话仍按 100% DPI 排版，图标网格 75.5px vs 真实桌面 115px）
+
+- **虚拟桌面图标/任务栏仍比真实桌面小一圈、网格更密**（`tools/dsvd.cs` `DpiFix`，tag `f72-dpi`）：f71 已把 `DesktopScaleFactor/DeviceScaleFactor` 正确传给子会话（本机强制 150% 实验：子会话 2560×1600 下 GDI 比例 150%、Explorer 图标列距实测 115px，与真实 150% 桌面完全一致），但宿主端 `DpiFix.Scale` 在 150% 机器上算成了 1.0 → 传给子会话的缩放百分比是 100，而不是 150。根因：f69 为合并任务栏鲸鱼图标调用了 UIAutomation（`ResolveHostAumidFromTaskbar`），Windows 因此把进程提升为 `SYSTEM_DPI_AWARE`；之后 GDI 的 `DESKTOPHORZRES/HORZRES` 都返回 2560（比值 1.0），f66/f71 的「物理÷逻辑」早退成 100%，`GetDpiForSystem` 分支根本没机会执行。
+  - 修复：`DpiFix.Ensure` 改为多源探测取最大可信值——① 临时 PMv2 线程 `SetThreadDpiAwarenessContext(-4)` + `GetDpiForSystem`/`GetDpiForMonitor`（不受进程感知模式影响，150% 子会话实测返回 144）；② 当前进程 `GetDpiForSystem`（系统感知进程在 150% 下实测 144）；③ GDI 物理/逻辑比值（仅在 >1.05 时采信，兼容 unaware 老路径）；④ 注册表 `LogPixels` 兜底。`PhysicalWidth/PhysicalHeight` 仍取 GDI 物理像素（系统感知进程下 `Screen.Bounds` 本身也是物理 2560×1600）。日志 `f66 dpi scale=… src=pmv2:144|GetDpiForSystem:144|gdi:…`。
+  - **子会话真实 DPI 自检**：`guestkey` 启动时写 `%TEMP%\vd\guestkey.dpi.<sid>`（`pct=150 logical=1707x1067 phys=2560x1600`）；宿主连上后读取并打印 `child session dpi: … (host pct=150) OK 1:1 / MISMATCH`，任意机器都能从日志确认图标网格是否 1:1。`BuildTag`/`GuestKeyBuildTag`/`EXPECTED_HOST_BUILD` 升至 `f72-dpi`，升级后自动注销旧子会话并按 150% 重建。
+  - 本机 100% 实测：`f66 dpi scale=1 src=pmv2:96`、`host screen logical=1920x1080 physical=1920x1080 dpiScale=1 remoteDesktop=1920x1080`、`ext.DesktopScaleFactor=100`，新 session 11 `child session dpi: pct=100 logical=1920x1080 phys=1920x1080 (host pct=100) OK 1:1`。150% 子会话探针（系统感知进程，复刻 dsvd 被 UIA 提升后的状态）：`aw=1 GetDpiForSystem=144`、PMv2 线程 `GetDpiForSystem=144/GetDpiForMonitor=144`；强制 150% 子会话桌面截图实测图标 4 列中心 56.5/171.5/286.5/401.5 → 列距 115px，与真实 150% 桌面列距 115px 一致。
+
 ## 未发布 · f71（2026-12-16 150% 机器截图取证：虚拟桌面图标比真实桌面小一圈/位置对不上 + 重装后 CrossDeviceResume 弹窗仍在）
 
 - **虚拟桌面图标大小/网格位置与真实桌面不 1:1（任意机器通用）**（`tools/dsvd.cs`）：150% 机器截图实测宿主真实桌面图标列距 ≈105–110 物理 px、行距 ≈145–150 px；虚拟桌面列距 ≈78 px、行距 ≈103 px，比例 0.72 ≈ 100/150 —— 子会话桌面分辨率够大，但 Explorer 仍按 **100% DPI 缩放**排版（图标/文字整体小一圈、网格更密、起始边距也缩小）；旧代码把 `DesktopScaleFactor` 设到 `AdvancedSettings9` 上，该属性不存在，日志每次 `adv.DesktopScaleFactor failed`。
