@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f74-dialog";
+    const string GuestKeyBuildTag = "f75-resize";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -394,6 +394,9 @@ static class P
     static bool settingsHidden;
     static Rectangle settingsHiddenRect;
     static RECT lastOwnerRect;
+    // f75：上一次观察到的 DSH 真实客户区（屏幕坐标），用于在「只拉窗口边框、
+    // 不移动窗口」时也立刻发现尺寸变化并重建活动区。
+    static Rectangle lastOwnerClientRect;
     static bool animating;
     // f66（用户 bug：点大窗 ✕ 缩回小屏 = 大窗瞬间消失 → 小屏先闪出来 → 大窗快照又弹出来缩一遍）：
     // EnterMini/EnterBig 在快照动画真正启动（animating=true）之前，有一段同步准备期：
@@ -550,6 +553,12 @@ static class P
     static bool AreaBaseSet;
     // f70：前端上报的「顶栏高度 / 视口高度」千分比（缩放无关）。-1 = 未上报（旧前端）。
     static int AreaTopFrac = -1;
+    // f75：顶栏高度的宿主物理像素（一旦从 report 算出就固定为绝对值）。
+    // 窗口只有宽度/高度变化时，顶栏的物理高度不变；如果按比例随高度重算，
+    // 缩高窗口会把小屏允许区顶界越算越低。活动区宽高则每帧直接从 DSH 真实
+    // 客户区取，完全不依赖前端在 resize 期间是否成功上报。
+    static int AreaTopPx = -1;
+    static int lastAreaCanonLogTick;
     // handoff §new: the mini window itself is positioned from an ABSOLUTE
     // offset to the DSH owner, not by accumulating per-frame deltas. A missed
     // timer tick during a fast drag then self-corrects on the next tick
@@ -1616,6 +1625,10 @@ static class P
     {
         if (switching) return;   // f66：切换准备期不做任何轮询/自愈（见 switching 注释）
         EnsureOwner();
+        // f75：每 200ms 兜底把活动区同步到 DSH 真实客户区（1ms follow 定时器在设置停靠/
+        // 动画期会早退，这个兜底保证窗口尺寸变化后活动区永远不会停在旧宽高）。
+        if (Mode == "mini" && AreaBaseSet && !animating && !ownerGoneHidden && !settingsHidden)
+            RefreshAreaFromBase();
         OwnerExitWatchdog();   // f30 fix 2: self-exit when DSH is really gone
         CheckUi();
         // f41/功能C（T04）：自动化命令轮询。刻意放在 CheckUi() 之后、显示判定之前：
@@ -2365,16 +2378,64 @@ static class P
     // 宿主自己点得出真实客户区，所以尺寸只要明显对不上（<90% 或 >115%），就用
     // 「真实客户区 - 顶栏(按前端上报的占比，缩放无关)」重建活动区。100% 机器比例
     // ≈1 时完全不改，保持前端上报值。
+    static int ClampAreaTopPx(int top, Rectangle c)
+    {
+        int maxTop = Math.Max(0, c.Height - 160);
+        if (top < 0) top = 0;
+        if (top > maxTop) top = maxTop;
+        return top;
+    }
+
+    static int ResolveAreaTopPx(Rectangle c)
+    {
+        if (c.Height <= 0) return 0;
+        if (AreaTopPx >= 0) return ClampAreaTopPx(AreaTopPx, c);
+        int tf = (AreaTopFrac >= 0 && AreaTopFrac <= 400) ? AreaTopFrac : 50;
+        return ClampAreaTopPx((int)Math.Round(c.Height * (tf / 1000.0)), c);
+    }
+
+    // f75：report 里记下顶栏物理高度。新前端带 tf（千分比）直接换算；旧前端没有 tf 时，
+    // 如果 report 宽度和真实客户区一致（100% 机器 / 未缩放），用 客户区高 - report高 反推；
+    // 否则按 DSH 顶栏约 5% 兜底。
+    static void NoteAreaTopFromReport(Rectangle report, int topFrac, Rectangle c)
+    {
+        if (c.IsEmpty) return;
+        if (topFrac >= 0 && topFrac <= 400)
+        {
+            AreaTopFrac = topFrac;
+            AreaTopPx = ClampAreaTopPx((int)Math.Round(c.Height * (topFrac / 1000.0)), c);
+            return;
+        }
+        if (AreaTopPx >= 0) return;
+        if (report.Width >= 1 && Math.Abs(report.Width - c.Width) <= Math.Max(4, c.Width / 100)
+            && report.Height >= 100 && report.Height <= c.Height)
+        {
+            AreaTopPx = ClampAreaTopPx(c.Height - report.Height, c);
+        }
+        else
+        {
+            AreaTopPx = ClampAreaTopPx((int)Math.Round(c.Height * 0.05), c);
+        }
+    }
+
+    // f75：宿主权威活动区 = 当前 DSH 真实客户区 - 顶栏物理高度。
+    // 不依赖前端 CSS 视口尺寸、不依赖 resize 期间前端上报是否成功，100%/150%/175%/200% 通用。
+    static Rectangle CanonicalAreaFromOwnerClient(Rectangle c)
+    {
+        if (c.Width < 240 || c.Height < 160) return Rectangle.Empty;
+        int top = ResolveAreaTopPx(c);
+        var full = new Rectangle(c.Left, c.Top + top, c.Width, c.Height - top);
+        if (full.Width < 240 || full.Height < 160) return Rectangle.Empty;
+        return full;
+    }
+
     static Rectangle NormalizeAreaFromFrontend(Rectangle a, int topFrac)
     {
         if (a.Width < 1 || a.Height < 1) return a;
         var c = OwnerClientRectNow();
         if (c.IsEmpty) return a;
-        int tf = (topFrac >= 0 && topFrac <= 400) ? topFrac : AreaTopFrac;
-        if (tf < 0 || tf > 400) tf = 50; // 旧前端无 atf：按 DSH 顶栏约 40/800=5% 兜底
-        int topHost = (int)Math.Round(c.Height * (tf / 1000.0));
-        if (topHost < 0) topHost = 0;
-        if (topHost > c.Height - 160) topHost = Math.Max(0, c.Height - 160);
+        NoteAreaTopFromReport(a, topFrac, c);
+        int topHost = ResolveAreaTopPx(c);
         var full = new Rectangle(c.Left, c.Top + topHost, c.Width, c.Height - topHost);
         if (full.Width < 240 || full.Height < 160) return a;
         double rw = a.Width / (double)c.Width;
@@ -2385,8 +2446,9 @@ static class P
         if (nowTick - lastAreaNormLogTick < 0 || nowTick - lastAreaNormLogTick >= 3000)
         {
             lastAreaNormLogTick = nowTick;
-            W_("area normalized (dpi/zoom mismatch): report=" + a + " client=" + c + " tf=" + tf
-               + " -> " + full + " ratio=" + rw.ToString("0.###") + "x" + rh.ToString("0.###"));
+            int tfLog = (topFrac >= 0 && topFrac <= 400) ? topFrac : (AreaTopFrac >= 0 && AreaTopFrac <= 400 ? AreaTopFrac : 50);
+            W_("area normalized (dpi/zoom mismatch): report=" + a + " client=" + c + " tf=" + tfLog
+               + " topPx=" + topHost + " -> " + full + " ratio=" + rw.ToString("0.###") + "x" + rh.ToString("0.###"));
         }
         return full;
     }
@@ -2409,6 +2471,35 @@ static class P
         if (!AreaBaseSet || AreaBase.IsEmpty) return;
         var o = OwnerRectNow();
         if (o.IsEmpty) return;
+        // f75：每次刷新都以当前真实客户区为准重建活动区。视频里的「拉小 DSH 小屏
+        // 停在旧位置被裁没 / 拉大后活动区仍卡在旧窄宽」就是前端 resize 期间的上报
+        // 没有到达宿主、而宿主只在 owner 移动时才刷新活动区造成的：缩小时被
+        // Intersect(owner) 裁成窄区，拉大时因为 dx=dy=0 没人再刷新。这里直接
+        // 按物理客户区 + 固定顶栏像素重建，任何缩放档位/任何上报时序都不会卡旧宽度。
+        var c = OwnerClientRectNow();
+        if (!c.IsEmpty)
+        {
+            var full = CanonicalAreaFromOwnerClient(c);
+            if (!full.IsEmpty)
+            {
+                bool diff = Math.Abs(full.Width - AreaBase.Width) > 1
+                         || Math.Abs(full.Height - AreaBase.Height) > 1
+                         || Math.Abs(full.X - AreaBase.X) > 2
+                         || Math.Abs(full.Y - AreaBase.Y) > 2;
+                if (diff)
+                {
+                    int nowTick = Environment.TickCount;
+                    if (nowTick - lastAreaCanonLogTick < 0 || nowTick - lastAreaCanonLogTick >= 500)
+                    {
+                        lastAreaCanonLogTick = nowTick;
+                        W_("area sync to owner client: client=" + c + " topPx=" + ResolveAreaTopPx(c)
+                           + " base=" + AreaBase + " -> " + full);
+                    }
+                    AreaBase = full;
+                    AreaBaseOwner = o.Location;
+                }
+            }
+        }
         var a = new Rectangle(AreaBase.X + (o.X - AreaBaseOwner.X),
                               AreaBase.Y + (o.Y - AreaBaseOwner.Y),
                               AreaBase.Width, AreaBase.Height);
@@ -2636,6 +2727,13 @@ static class P
                         if (cr != want)
                         {
                             MiniRect = cr;
+                            RECT ow;
+                            if (dshOwner != IntPtr.Zero && GetWindowRect(dshOwner, out ow))
+                            {
+                                miniOwnerOffset = new Point(cr.X - ow.L, cr.Y - ow.T);
+                                miniOffsetSet = true;
+                                lastOwnerRect = ow;
+                            }
                             SetWindowPos(form.Handle, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height, SWP_NOZORDER | SWP_NOACTIVATE);
                             if (overlay != null && overlay.Visible) overlay.Follow();
                         }
@@ -2796,6 +2894,7 @@ static class P
         if (dshOwner != IntPtr.Zero)
         {
             SetWindowLongPtr(form.Handle, GWLP_HWNDPARENT, dshOwner);
+            lastOwnerClientRect = OwnerClientRectNow();
             if (AreaBaseSet) RefreshAreaFromBase();
             lastOwnerRect = ReadOwnerRect();
             if (ownerAutoHidden) RestoreMiniForOwner();
@@ -3470,6 +3569,8 @@ static class P
         if (lastOwnerRect.R == 0 && lastOwnerRect.B == 0)
         {
             lastOwnerRect = r;
+            var oc0 = OwnerClientRectNow();
+            if (!oc0.IsEmpty) lastOwnerClientRect = oc0;
             if (!AreaBaseSet && !MiniArea.IsEmpty) RebaseArea(MiniArea, OwnerRectNow());
             // record the mini window's fixed offset from the DSH owner (real rect).
             // If the mini HWND rect is momentarily unavailable, fall back to the
@@ -3482,11 +3583,27 @@ static class P
         int dx = r.L - lastOwnerRect.L;
         int dy = r.T - lastOwnerRect.T;
         lastOwnerRect = r;
-        if (dx == 0 && dy == 0) return;
-        lastOwnerMoveTick = Environment.TickCount;
+        // f75：右边框 resize 不会产生 dx/dy；检测 DSH 真实客户区尺寸变化，
+        // 让活动区和小屏在新尺寸下立刻重建/夹紧，而不是等下一次拖顶栏。
+        bool clientResized = false;
+        var oc = OwnerClientRectNow();
+        if (!oc.IsEmpty)
+        {
+            if (lastOwnerClientRect.IsEmpty) lastOwnerClientRect = oc;
+            else if (Math.Abs(oc.Width - lastOwnerClientRect.Width) > 1
+                  || Math.Abs(oc.Height - lastOwnerClientRect.Height) > 1)
+            {
+                clientResized = true;
+                lastOwnerClientRect = oc;
+            }
+            else lastOwnerClientRect = oc;
+        }
+        if (dx == 0 && dy == 0 && !clientResized) return;
+        if (dx != 0 || dy != 0) lastOwnerMoveTick = Environment.TickCount;
         try
         {
             // 活动区按「相对 DSH 的本地偏移」重算，绝不在这里再按前端 delta 平移一次。
+            // f75：RefreshAreaFromBase 内部会按当前真实客户区重建活动区（resize 也生效）。
             RefreshAreaFromBase();
             Rectangle want;
             if (miniOffsetSet)
@@ -3504,10 +3621,14 @@ static class P
             }
             var cr = ClampMini(want);
             MiniRect = cr;
+            // 缩小 DSH 时小屏被边框推着走：把夹紧后的新位置写回偏移，
+            // 否则下一次移动 DSH 它会弹回旧偏移（右侧留空 / 跳位）。
+            if (cr != want && miniOffsetSet)
+                miniOwnerOffset = new Point(cr.X - r.L, cr.Y - r.T);
             SetWindowPos(form.Handle, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height, SWP_NOZORDER | SWP_NOACTIVATE);
             // DSH 被快速拖动时，小屏位置可能晚一帧。窗口 Region 跟 DSH 客户区求交，
             // 这一帧宁可被裁掉一条边，也绝不跑到 DSH 外面去。
-            if (Environment.TickCount - lastRegionTick >= 16)
+            if (clientResized || Environment.TickCount - lastRegionTick >= 16)
             {
                 lastRegionTick = Environment.TickCount;
                 ApplyMiniRegion(cr.Width, cr.Height);
@@ -3738,6 +3859,7 @@ static class P
     static Rectangle ComputeMiniRect(bool resetRect)
     {
         if (dshOwner == IntPtr.Zero) FindDshOwner();
+        if (AreaBaseSet) RefreshAreaFromBase(); // f75：缩回小屏前先按当前 DSH 客户区重建活动区
         if (MiniArea.IsEmpty || !AreaLooksValid(MiniArea)) MiniArea = Rectangle.Inflate(Screen.PrimaryScreen.WorkingArea, -16, -16);
         // f25/C: 一次性标志——这次调用是否要尊重前端显式给的矩形。用完即清。
         bool explicitNow = explicitMiniRect;

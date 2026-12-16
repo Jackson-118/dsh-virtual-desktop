@@ -601,19 +601,34 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
 
           let lastArea = ''
 
+          // f75：只有 POST 真正成功才把 key 记为已上报；失败/被系统 modal resize loop
+          // 卡住的请求不会「假装成功」而把最终尺寸吞掉。序号保证旧请求晚回来时不会
+          // 把更新的几何覆盖成旧值。
+          let areaReqSeq = 0
+          let areaOkSeq = 0
           function syncArea() {
             if (state.status?.visible === false) return
             const g = miniGeometry()
             if (!g) return
-            const key = [g.area.x, g.area.y, g.area.w, g.area.h].join(',')
+            const key = [g.area.x, g.area.y, g.area.w, g.area.h, g.area.tf].join(',')
             if (key === lastArea) return // 窗口尺寸/位置变化才上报
-            lastArea = key
+            const seq = ++areaReqSeq
             const payload = { area: g.area } // f40: diag 移除，/view 协议最小化为 area-only
-            POST('dsh-virtual-desktop/view', payload).catch(() => {})
+            POST('dsh-virtual-desktop/view', payload).then(() => {
+              if (seq > areaOkSeq) { areaOkSeq = seq; lastArea = key }
+            }).catch(() => {})
+          }
+          // 拖 DSH 边框时浏览器/插件后端可能短暂被系统 resize 循环阻塞；
+          // 松手 120ms 后再补一次，确保最终宽高一定送达宿主。
+          let areaSettleTimer = 0
+          function queueAreaSettle() {
+            clearTimeout(areaSettleTimer)
+            areaSettleTimer = setTimeout(syncArea, 120)
           }
           // 以前 1 秒才同步一次，拖 DSH 窗口时小屏会明显掉队；40ms 足够跟手，也不至于刷爆本地接口
           setInterval(syncArea, 40)
-          window.addEventListener('resize', syncArea)
+          window.addEventListener('resize', () => { syncArea(); queueAreaSettle() })
+          window.addEventListener('focus', syncArea)
 
           async function act(role) {
             if (state.busy) return
