@@ -70,7 +70,7 @@ const CREDWPF = join(here, 'tools', 'credwpf.exe')
 // f71：必须与 tools/dsvd.cs 的 GuestKeyBuildTag / guestkey.cs 的 BuildTag 一致。
 // DSH 卸载重装/热重载插件后旧 dsvd.exe 可能还活着（还是旧 guestkey / 旧弹窗守卫），
 // spawnHost 发现 status.json 里的 build 不是这个值，就先停旧宿主再起新版。
-const EXPECTED_HOST_BUILD = 'f77-settings'
+const EXPECTED_HOST_BUILD = 'f79-anim'
 
 const DEFAULT_SETTINGS = {
   width: 0,          // 0 = 跟随屏幕工作区
@@ -1118,7 +1118,7 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_screen',
-    description: '截取 DSH 虚拟桌面（隔离的虚拟桌面子会话）的当前画面，保存为 JPEG 并返回文件绝对路径与分辨率。桌面是独立的隔离子会话，看不到也不会影响用户真实电脑上的窗口。看完截图后用 vd_click / vd_move / vd_scroll 按同一套像素坐标操作它。',
+    description: '截取 DSH 虚拟桌面（隔离的虚拟桌面子会话）的当前画面，保存为 JPEG 并返回文件绝对路径与分辨率。桌面是独立的隔离子会话，看不到也不会影响用户真实电脑上的窗口。看完截图后用 vd_click / vd_move / vd_scroll / vd_drag 按同一套像素坐标操作它。**所有鼠标点击、移动、滚动和拖动都必须调用这些 vd_ 工具完成（不要用 Blender 脚本或后台代码代替鼠标操作），这样虚拟桌面里才会显示点击双圈火花、移动拖影和拖动发光轨迹动画。**',
     parameters: {},
     output: vdOutput,
     async execute() {
@@ -1148,7 +1148,7 @@ export function apply(ctx) {
                 '，child_y = img_y × ' + deskH + ' / ' + imgH + '。'
               : '图与桌面同尺寸，直接用图上的像素坐标即可。') +
             '坐标系原点在桌面左上角，x 向右、y 向下，取值范围 0..' + Math.max(0, deskW - 1) + ' / 0..' + Math.max(0, deskH - 1) + '。' +
-            'vd_click / vd_move / vd_scroll 接收的就是这套**桌面像素**。',
+            'vd_click / vd_move / vd_scroll / vd_drag 接收的就是这套**桌面像素**。所有鼠标操作请走这些 vd_ 工具（不要用 Blender 脚本/后台代码直接改鼠标），这样虚拟桌面上才会播放点击/拖动动画。',
         }
       })
     },
@@ -1156,7 +1156,7 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_click',
-    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的一次点击：先移动光标到 x,y 再按下抬起。支持左键/右键/中键/双击。操作发生在隔离桌面内部，用户真实电脑的鼠标指针和前台窗口完全不受影响。',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的一次点击：先移动光标到 x,y 再按下抬起。支持左键/右键/中键/双击。点击时虚拟桌面会显示醒目的双圈、放射火花和中心闪光动画。操作发生在隔离桌面内部，用户真实电脑的鼠标指针和前台窗口完全不受影响。',
     parameters: {
       x: { type: 'number', description: '目标点 x（子会话桌面像素 0..width-1，width 取 vd_screen 的返回值）' },
       y: { type: 'number', description: '目标点 y（子会话桌面像素 0..height-1，height 取 vd_screen 的返回值）' },
@@ -1192,7 +1192,7 @@ export function apply(ctx) {
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'vd_move',
-    description: '把 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的光标移动到 x,y，不点击。用于悬停展开菜单、拖拽起点。光标只在那台隔离桌面里移动，用户真实电脑的鼠标指针不动。',
+    description: '把 DSH 虚拟桌面（隔离的虚拟桌面子会话）里的光标移动到 x,y，不点击。用于悬停展开菜单或定位光标。光标只在那台隔离桌面里移动并显示拖影，用户真实电脑的鼠标指针不动；需要按住拖动时请用 vd_drag。',
     parameters: {
       x: { type: 'number', description: '目标点 x（子会话桌面像素）' },
       y: { type: 'number', description: '目标点 y（子会话桌面像素）' },
@@ -1213,8 +1213,44 @@ export function apply(ctx) {
   })))
 
   disposers.push(ctx.tools.register(defineTool({
+    name: 'vd_drag',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里执行一次真实鼠标拖拽：从 (x1,y1) 按下按键，平滑移动到 (x2,y2) 后松开。用于拖滑块、拖物体、拖窗口边缘或框选。虚拟桌面里会显示醒目的高亮拖动轨迹、流动箭头、抓取光圈和松手光环；真实电脑的鼠标和窗口完全不受影响。',
+    parameters: {
+      x1: { type: 'number', description: '起点 x（子会话桌面像素）' },
+      y1: { type: 'number', description: '起点 y（子会话桌面像素）' },
+      x2: { type: 'number', description: '终点 x（子会话桌面像素）' },
+      y2: { type: 'number', description: '终点 y（子会话桌面像素）' },
+      button: { type: 'string', description: '拖拽按键：left（默认）| right | middle' },
+    },
+    output: vdOutput,
+    async execute(args) {
+      const ready = automationReady()
+      if (!ready.ok) return { ok: false, text: ready.text }
+      const x1 = readCoord(args.x1)
+      const y1 = readCoord(args.y1)
+      const x2 = readCoord(args.x2)
+      const y2 = readCoord(args.y2)
+      if (x1 === null || y1 === null || x2 === null || y2 === null) {
+        return { ok: false, text: 'vd_drag 的 x1 / y1 / x2 / y2 必须是数字（子会话桌面像素坐标）。' }
+      }
+      const button = String(args.button ?? 'left').trim().toLowerCase()
+      if (!['left', 'right', 'middle'].includes(button)) {
+        return { ok: false, text: 'vd_drag 的 button 只接受 left / right / middle。' }
+      }
+      return serialize(async () => {
+        const out = await sendCommand('drag', { x1, y1, x2, y2, button })
+        if (!out.ok) return { ok: false, text: automationErrorText(out) }
+        return {
+          ok: true,
+          text: '已在虚拟桌面里从 (' + x1 + ',' + y1 + ') 拖动到 (' + x2 + ',' + y2 + ')（' + button + ' 键）。真实电脑的鼠标没有被移动。',
+        }
+      })
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
     name: 'vd_scroll',
-    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里滚动滚轮：光标先移到 x,y，再按 delta 格数滚动（正数向上、负数向下）。只滚动隔离桌面里的内容，不影响用户真实电脑。',
+    description: '在 DSH 虚拟桌面（隔离的虚拟桌面子会话）里滚动滚轮：光标先移到 x,y，再按 delta 格数滚动（正数向上、负数向下）。滚动时会显示青蓝色滚动箭头动画。只滚动隔离桌面里的内容，不影响用户真实电脑。',
     parameters: {
       x: { type: 'number', description: '滚轮位置 x（子会话桌面像素）' },
       y: { type: 'number', description: '滚轮位置 y（子会话桌面像素）' },

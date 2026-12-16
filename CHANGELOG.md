@@ -1,5 +1,16 @@
 # Changelog
 
+## 未发布 · f79（2026-12-16 虚拟桌面看不到鼠标点击/拖动动画；打开虚拟桌面后腾讯电脑管家等托盘软件跑到子会话、主桌面图标消失）
+
+- **动画问题根因**：f54/f56/f57/f59 的旧实现只有极轻微的移动/点击/滚动提示（点击涟漪 alpha 58、半径 8→20px，光标压到 10~11px），观感几乎不可见；且没有拖动工具/拖动协议，AI 在 Blender 等场景里拖拽时只能靠脚本或拆成移动，虚拟桌面不显示任何拖动轨迹。
+- **动画修复（`tools/dsvd.cs` `CursorAnim`）**：点击改为按左/右/中键配色的「外发光主环 + 延迟第二圈 + 8 向火花 + 中心柔光/白点 + 按下压缩回弹」（`RippleMs=560`）；移动加 12 点拖影（`TrailMs=340`）和光标光晕；新增 `CursorAnim.Drag(x1,y1,x2,y2,button,duration)`，440ms 内绘制起点、青蓝发光宽线 + 主色线 + 高光、沿轨迹流动的箭头、抓取点脉冲圈，松手后终点双圈扩散并保留 480ms 余像；滚动箭头加粗、加阴影和青蓝配色；光标最小尺寸提升到 12px。
+- **新增 `vd_drag` 工具**：`tools/guestkey.cs` 新增 `DRAG` 协议与 `DoDrag`（按下 → 22 步×20ms 平滑移动 → 抬起，真实投递鼠标输入到子会话）；`tools/dsvd.cs` 新增 `drag` 命令分支并同步播放拖动动画；`index.js` 注册第 12 个工具 `vd_drag(x1,y1,x2,y2,button=left|right|middle)`，并在 `vd_screen` / 工具描述与 README 中明确要求 AI 的所有点击/移动/滚动/拖动都走 `vd_*` 工具（不要用 Blender 脚本或后台代码代替鼠标），否则不会触发虚拟鼠标动画。
+- **托盘/杀毒软件迁移问题根因**：子会话是一次新的同用户登录，Windows 会再次执行 HKCU/HKLM Run、RunOnce、启动文件夹等开机启动项；单实例/托盘类安全软件在子会话再起一份后接管单实例，导致主会话托盘退出、主桌面图标「消失」，必须手动重开。
+- **启动项守卫（`tools/guestkey.cs`）**：`Main` 拿到单实例锁后紧接 `DIALOGGUARD` 启动 `STARTUPGUARD`，早于 Explorer/启动项。启动时快照其它非零会话（主会话）正在运行的进程名，并解析 HKCU/HKLM Run/RunOnce、WOW6432Node Run/RunOnce 与用户/公共启动文件夹的可执行名；之后 32 秒（前 8 秒 50ms、之后 120ms 轮询）只结束本会话中「同名、非 Windows 目录、无可见主窗口且不在白名单」的进程，白名单含 explorer/dwm/系统 shell/guestkey/Blender/Edge/Chrome/Python/Node/PowerShell 以及输入法 `ChsIME`、`TabTip`（避免误杀导致输入法反复重启）。日志记录 `STARTUPGUARD started/killed/kill failed/finished`。
+- **实测（真实子会话）**：`dsvd.exe` 以真实环境启动连接新建子会话 52，`guestkey.exe` 正常拉起（`guestkey build f79-anim`、`STARTUPGUARD started sid=52`）。`vd_click` 与 `vd_drag` 命令均返回 `ok:true`，`guestkey.log` 记录 `automation MC ...`、`automation DRAG 14343,34013 -> 51226,31583 b=0 steps=22 delay=20`；真实截图抓到 16 帧点击（双圈+8 向火花+中心闪光）和 22 帧拖动（青蓝发光轨迹+流动箭头+抓取圈+终点扩散环），见证据 29。
+- **守卫实测**：在主会话启动带 Run 键的无窗口托盘探针 `probe_tray.exe` 模拟驻留安全软件；子会话 52 登录后 `STARTUPGUARD` 在 7.1s 时击杀子会话副本（`killed name=probe_tray pid=26232 session=52`），主会话探针 PID 28748 始终存活；随后还拦下 `cncmd`、`WidgetBoard`、`AUEPMaster`、`lghub_system_tray`、`TranslucentTB` 等子会话重复托盘副本，`STARTUPGUARD finished killed=7 candidates=66 sid=52`，且不再出现 `ChsIME` 被杀风暴。只读访问被拒绝的管理员级进程会记录 `kill failed`，不阻塞其它拦截。测试后已清理测试 Run 键、探针与子会话。见证据 30。
+- **构建与部署**：`EXPECTED_HOST_BUILD` / `GuestKeyBuildTag` / `guestkey.cs BuildTag` 统一为 `f79-anim`，`package.json` 0.5.34；`dsvd.exe`（162,816 B，SHA256 前 12 位 `C7ABE38B4423`）、`guestkey.exe`（47,616 B，SHA256 前 12 位 `259CD2258E22`）重编译并通过 `node --check index.js`，已同步插件安装目录、`%APPDATA%\dsh-virtual-desktop\guestkey.exe` 与 `guestkey.version`，DSH 已正常重启。
+
 ## 未发布 · f78（2026-12-16 点「新建会话」后的空白新对话页右上角没有圆点，只能回旧对话关闭虚拟桌面）
 
 - **根因（`client.js` `dotAnchor()`）**：新建会话尚未发第一条消息时，DSH 使用居中的欢迎/输入页布局，对话区右上角只有「打开右侧边栏」按钮，**没有「更多操作」⋮**。原锚点逻辑只认「更多操作/更多/More」或「⋮ 左侧同排按钮」，而「打开右侧边栏」被 `SIDE_DOCK_LABEL_RE` 排除，导致 `dotAnchor()` 返回 `null` → `tickDot()` 每帧 `hideDot()`；虚拟桌面宿主仍在运行，但新对话页右上角看不到圆点，只能回到旧对话或设置里关闭。发第一条消息后 DSH 渲染出带 ⋮ 的会话头，圆点才会自行回来。

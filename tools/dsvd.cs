@@ -325,7 +325,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f77-settings";
+    const string GuestKeyBuildTag = "f79-anim";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -4680,6 +4680,24 @@ static class P
                 break;
             }
 
+            case "drag":
+            {
+                // f79：vd_drag —— guestkey 的 DRAG 一次性完成 MD + 渐进 M + MU，
+                // 宿主同时播放拖动轨迹/流动箭头/抓取圈/松手环，观感与真实拖动同步。
+                int x1 = GetInt(text, "x1", 0), y1 = GetInt(text, "y1", 0);
+                int x2 = GetInt(text, "x2", 0), y2 = GetInt(text, "y2", 0);
+                string button = GetStr(text, "button", "left").ToLowerInvariant();
+                int b = button == "right" ? 1 : button == "middle" ? 2 : 0;
+                const int steps = 22;
+                const int delay = 20;
+                batches.Add(new string[] {
+                    "DRAG " + AbsCoord(x1, rw) + " " + AbsCoord(y1, rh) + " " +
+                    AbsCoord(x2, rw) + " " + AbsCoord(y2, rh) + " " + b + " " + steps + " " + delay
+                });
+                CursorAnim.Drag(x1, y1, x2, y2, b, steps * delay);
+                break;
+            }
+
             case "type":
             {
                 string body = GetJsonStr(text, "text");
@@ -6383,7 +6401,7 @@ static class P
         // 缩小用大帧，边缘不发虚；放大不超 48px（不出现「巨型箭头」）。
         // 64 档当前不会被选中（target 上限 48、48 档恰好 1:1 最清晰）——保留作素材，无害。
         const float CursorBaseSize = 32f;             // 与 .cur 32px 档一致的基准
-        const int CursorMinPx = 10;                   // f59：mini 下限 8→10，保底可见但不过大
+        const int CursorMinPx = 12;                   // f79：mini 下限 10→12，配合光晕更醒目
         const int CursorMaxPx = 48;                   // 上限：等于 48px 档，绝不放到 64
         static readonly int[] CursorSizes = { 32, 48, 64 };
         static readonly IntPtr[] cursorIcons = new IntPtr[3];
@@ -6391,15 +6409,18 @@ static class P
         static bool cursorExitHooked;
 
         const int MaxItems = 32;
-        const int MoveMs = 140;
-        const int RippleMs = 420;
-        const int ScrollMs = 360;
-        const int DownMs = 150;      // click 按下相位：箭头轻下沉 1px
+        const int MoveMs = 220;          // f79：140→220ms，移动更容易看清（带拖影）
+        const int RippleMs = 560;        // f79：420→560ms，双圈 + 火花 + 闪光
+        const int ScrollMs = 420;
+        const int DownMs = 160;      // click 按下相位：箭头轻下沉 / 回弹
+        const int DragFadeMs = 480;      // 拖动结束后轨迹/终点环的余像时长
+        const int TrailMs = 340;         // 光标拖影寿命
+        const int TrailMax = 12;
         const int HoldMs = 800;      // 最后一个事件结束后的保持时长
         const int FadeMs = 260;      // 之后的淡出时长（淡完 Hide + 停表）
         const int TickMs = 16;       // ≈60fps
 
-        public class Ripple { public float X, Y; public int T0; }
+        public class Ripple { public float X, Y; public int T0; public int Button; }
         public class ScrollFx { public float X, Y; public int T0; public int Dir; }
 
         static readonly System.Collections.Generic.List<Ripple> ripples = new System.Collections.Generic.List<Ripple>();
@@ -6417,15 +6438,37 @@ static class P
         static int lastEventTick;
         static int lastErrTick;
 
+        // f79：拖动状态（真实输入由 guestkey 的 DRAG 渐进注入；宿主只负责视觉轨迹）
+        static bool dragging;
+        static float dragFromX, dragFromY, dragToX, dragToY;
+        static int dragT0, dragDur, dragButton, dragEndAt;
+
+        // f79：光标拖影（环状移位数组，最多 12 个采样点，零动态分配）
+        static readonly float[] trailX = new float[TrailMax];
+        static readonly float[] trailY = new float[TrailMax];
+        static readonly int[] trailT = new int[TrailMax];
+        static int trailN;
+        static int lastTrailTick;
+
         // ---- 复用 GDI+ 资源（每帧零位图/零 GDI 句柄/零 DC 分配；Draw 每帧仅一个小小的委托闭包）----
         static readonly SolidBrush arrowFill = new SolidBrush(Color.White);
         static readonly SolidBrush arrowShadow = new SolidBrush(Color.Black);
         static readonly Pen arrowEdge = new Pen(Color.Black, 1.2f);
         static readonly Pen ringPen = new Pen(Color.White, 2f);
+        static readonly Pen glowPen = new Pen(Color.White, 7f);
+        static readonly Pen sparkPen = new Pen(Color.White, 1.8f);
+        static readonly Pen trailPen = new Pen(Color.White, 3f);
+        static readonly Pen dragGlowPen = new Pen(Color.White, 9f);
+        static readonly Pen dragCorePen = new Pen(Color.White, 2.8f);
+        static readonly Pen dragThinPen = new Pen(Color.White, 1.2f);
+        static readonly Pen dragChevPen = new Pen(Color.White, 2f);
+        static readonly SolidBrush fxFill = new SolidBrush(Color.White);
+        static readonly SolidBrush dragDotBrush = new SolidBrush(Color.White);
         static readonly Pen scrollPen = new Pen(Color.White, 2f);
         static readonly PointF[] arrowPts = new PointF[7];
         static readonly PointF[] arrowShadowPts = new PointF[7];
         static readonly PointF[] chevPts = new PointF[3];
+        static readonly PointF[] sparkPts = new PointF[2];
         // 经典箭头 7 点（尖端 (0,0)），基准高 19.5
         static readonly float[] ArrowX = { 0f, 0f, 4.2f, 7.0f, 9.6f, 6.9f, 11.8f };
         static readonly float[] ArrowY = { 0f, 16.5f, 12.8f, 19.5f, 18.4f, 11.8f, 11.8f };
@@ -6452,7 +6495,8 @@ static class P
                     moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
                     moveT0 = now;
                     moving = (moveFromX != moveToX || moveFromY != moveToY);
-                    if (!moving) { cx = moveToX; cy = moveToY; }
+                    if (moving) AddTrail(cx, cy, now);
+                    else { cx = moveToX; cy = moveToY; }
                 }
                 lastEventTick = now;
                 Trim();
@@ -6463,7 +6507,7 @@ static class P
             catch (Exception e) { LogErr(e); }
         }
 
-        /// <summary>视觉通知：在子会话像素 (x, y) 画点击涟漪（多击画多个独立涟漪）。</summary>
+        /// <summary>视觉通知：在子会话像素 (x, y) 画点击特效（双圈 + 闪光 + 火花）。</summary>
         public static void Click(int x, int y, int button, int count)
         {
             try
@@ -6475,6 +6519,7 @@ static class P
                 if (!hasPos) { cx = x; cy = y; hasPos = true; moving = false; }
                 else if (Math.Abs(cx - x) > 0.5f || Math.Abs(cy - y) > 0.5f)
                 {
+                    AddTrail(cx, cy, now);
                     moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
                     moveT0 = now; moving = true;
                 }
@@ -6485,9 +6530,40 @@ static class P
                     Ripple r = new Ripple();
                     r.X = x; r.Y = y;
                     r.T0 = now + i * 160;      // 与真实多击的 ~200ms 轮询间隔同量级
+                    r.Button = button;
                     ripples.Add(r);
                 }
-                lastEventTick = now + (n - 1) * 160;
+                lastEventTick = now + (n - 1) * 160 + 120;
+                if (!EnsureVisible()) return;
+                StartClock();
+                Draw(now);
+            }
+            catch (Exception e) { LogErr(e); }
+        }
+
+        /// <summary>视觉通知：从 (x1,y1) 拖到 (x2,y2)（真实输入由 guestkey DRAG 渐进注入）。</summary>
+        public static void Drag(int x1, int y1, int x2, int y2, int button, int duration)
+        {
+            try
+            {
+                int now = Environment.TickCount;
+                EnsureCursorLayer();
+                if (cursor == null || cursor.IsDisposed) return;
+                AdvanceMove(now);
+                if (duration < 240) duration = 240;
+                if (duration > 1200) duration = 1200;
+                // 拖拽起点直接落位（与 guestkey 的 MD 操作一致），并重置拖影避免跨屏拉出假线
+                cx = x1; cy = y1; hasPos = true; moving = false;
+                dragFromX = x1; dragFromY = y1;
+                dragToX = x2; dragToY = y2;
+                dragT0 = now; dragDur = duration;
+                dragButton = button;
+                dragEndAt = 0;
+                dragging = true;
+                trailN = 0;
+                AddTrail(x1, y1, now);
+                lastEventTick = now;
+                Trim();
                 if (!EnsureVisible()) return;
                 StartClock();
                 Draw(now);
@@ -6507,6 +6583,7 @@ static class P
                 if (!hasPos) { cx = x; cy = y; hasPos = true; moving = false; }
                 else if (Math.Abs(cx - x) > 0.5f || Math.Abs(cy - y) > 0.5f)
                 {
+                    AddTrail(cx, cy, now);
                     moveFromX = cx; moveFromY = cy; moveToX = x; moveToY = y;
                     moveT0 = now; moving = true;
                 }
@@ -6531,6 +6608,9 @@ static class P
                 ripples.Clear();
                 scrolls.Clear();
                 moving = false;
+                dragging = false;
+                dragT0 = 0; dragEndAt = 0;
+                trailN = 0;
                 lastEventTick = 0;
                 StopClock();
                 if (cursor != null && !cursor.IsDisposed && cursor.Visible) cursor.Hide();
@@ -6546,6 +6626,9 @@ static class P
             cx = 0f; cy = 0f;
             moveFromX = 0f; moveFromY = 0f; moveToX = 0f; moveToY = 0f;
             moveT0 = 0;
+            dragFromX = 0f; dragFromY = 0f; dragToX = 0f; dragToY = 0f;
+            dragDur = 0; dragButton = 0;
+            trailN = 0;
         }
 
         // ============ 内部：队列 / 定时器 / 绘制 ============
@@ -6553,12 +6636,48 @@ static class P
         static void Trim()
         {
             // 队列上限 32：超出丢最旧（先丢老涟漪，再丢老滚动）
-            while (ripples.Count + scrolls.Count + (moving ? 1 : 0) >= MaxItems)
+            while (ripples.Count + scrolls.Count + (moving ? 1 : 0) + (dragging ? 1 : 0) >= MaxItems)
             {
                 if (ripples.Count > 0) { ripples.RemoveAt(0); continue; }
                 if (scrolls.Count > 0) { scrolls.RemoveAt(0); continue; }
                 break;
             }
+        }
+
+        /// <summary>f79：记录一个光标拖影采样点（桌面像素）；同一位置 28ms 内不重复记。</summary>
+        static void AddTrail(float x, float y, int now)
+        {
+            if (trailN > 0)
+            {
+                int last = trailN - 1;
+                float dx = x - trailX[last], dy = y - trailY[last];
+                if (dx * dx + dy * dy < 0.49f && now - trailT[last] < 28) return;
+            }
+            if (trailN >= TrailMax)
+            {
+                for (int i = 1; i < TrailMax; i++)
+                {
+                    trailX[i - 1] = trailX[i]; trailY[i - 1] = trailY[i]; trailT[i - 1] = trailT[i];
+                }
+                trailN = TrailMax - 1;
+            }
+            trailX[trailN] = x; trailY[trailN] = y; trailT[trailN] = now;
+            trailN++;
+            lastTrailTick = now;
+        }
+
+        static bool DragFxAlive(int now)
+        {
+            if (dragT0 == 0) return false;
+            int end = dragEndAt != 0 ? dragEndAt : dragT0 + dragDur;
+            return now <= end + DragFadeMs;
+        }
+
+        static Color Accent(int button, int alpha)
+        {
+            if (button == 1) return Color.FromArgb(alpha, 255, 159, 64);    // 右键：琥珀橙
+            if (button == 2) return Color.FromArgb(alpha, 176, 114, 255);   // 中键：紫
+            return Color.FromArgb(alpha, 66, 168, 255);                     // 左键/默认：青蓝
         }
 
         static bool EnsureVisible()
@@ -6610,8 +6729,10 @@ static class P
                     if (now - ripples[i].T0 >= RippleMs) ripples.RemoveAt(i);
                 for (int i = scrolls.Count - 1; i >= 0; i--)
                     if (now - scrolls[i].T0 >= ScrollMs) scrolls.RemoveAt(i);
+                if (dragEndAt != 0 && now - dragEndAt >= DragFadeMs) { dragT0 = 0; dragEndAt = 0; }
                 // 队列空且淡出结束 → 停表 + 藏窗（空闲零定时器、零重绘）
-                if (!moving && ripples.Count == 0 && scrolls.Count == 0 && now - lastEventTick >= HoldMs + FadeMs)
+                if (!moving && !dragging && !DragFxAlive(now) && ripples.Count == 0 && scrolls.Count == 0
+                    && now - lastEventTick >= HoldMs + FadeMs)
                 {
                     StopClock();
                     if (cursor.Visible) cursor.Hide();
@@ -6629,13 +6750,35 @@ static class P
 
         static void AdvanceMove(int now)
         {
+            if (dragging)
+            {
+                float p = (now - dragT0) / (float)dragDur;
+                if (p >= 1f)
+                {
+                    cx = dragToX; cy = dragToY; dragging = false; dragEndAt = now;
+                    lastEventTick = now;
+                    AddTrail(cx, cy, now);
+                    return;
+                }
+                if (p < 0f) p = 0f;
+                cx = dragFromX + (dragToX - dragFromX) * p;
+                cy = dragFromY + (dragToY - dragFromY) * p;
+                AddTrail(cx, cy, now);
+                return;
+            }
             if (!moving) return;
-            float p = (now - moveT0) / (float)MoveMs;
-            if (p >= 1f) { cx = moveToX; cy = moveToY; moving = false; return; }
-            if (p <= 0f) return;
-            float e = EaseOutCubic(p);
+            float mp = (now - moveT0) / (float)MoveMs;
+            if (mp >= 1f)
+            {
+                cx = moveToX; cy = moveToY; moving = false;
+                AddTrail(cx, cy, now);
+                return;
+            }
+            if (mp <= 0f) return;
+            float e = EaseOutCubic(mp);
             cx = moveFromX + (moveToX - moveFromX) * e;
             cy = moveFromY + (moveToY - moveFromY) * e;
+            AddTrail(cx, cy, now);
         }
 
         static float EaseOutCubic(float t)
@@ -6660,23 +6803,33 @@ static class P
                 arrowAlpha = f < 0f ? 0f : (f > 1f ? 1f : f);
             }
             float sink = 0f;
+            float press = 1f;
             for (int i = 0; i < ripples.Count; i++)
             {
                 int el = now - ripples[i].T0;
                 if (el < 0 || el >= DownMs) continue;
                 float d = 1f - el / (float)DownMs;
                 if (d > sink) sink = d;
+                float ps = 0.84f + 0.16f * EaseOutCubic(el / (float)DownMs);
+                if (ps < press) press = ps;
             }
+            if (dragging || (dragEndAt != 0 && now - dragEndAt < 140)) press = Math.Min(press, 0.86f);
             PointF lp = cursor.ToLayer(cx, cy);
             float lx = lp.X;
-            float ly = lp.Y + sink;                 // 点击按下相位：箭头轻下沉 1px
-            float ui = cursor.UiScale;              // 涟漪/滚动箭头仍用夹紧倍率（mini 上也看得见）
+            float ly = lp.Y + sink * 1.2f;          // 点击按下相位：箭头轻下沉
+            float ui = cursor.UiScale;              // 涟漪/特效仍用夹紧倍率（mini 上也看得见）
             float real = cursor.RealScale;          // f57：光标本体跟真实缩放走（不夹 0.6）
             cursor.PaintFrame(delegate(Graphics g)
             {
+                DrawDragRibbon(g, now, ui);
+                DrawTrail(g, now, ui);
                 for (int i = 0; i < ripples.Count; i++) DrawRipple(g, ripples[i], now, ui);
                 for (int i = 0; i < scrolls.Count; i++) DrawScroll(g, scrolls[i], now, ui);
-                if (arrowAlpha > 0.004f) DrawCursor(g, lx, ly, ui, real, arrowAlpha);
+                if (arrowAlpha > 0.004f)
+                {
+                    DrawCursorHalo(g, lx, ly, real, ui, arrowAlpha, now);
+                    DrawCursor(g, lx, ly, ui, real, arrowAlpha, press);
+                }
             });
         }
 
@@ -6747,10 +6900,34 @@ static class P
             }
         }
 
-        static void DrawCursor(Graphics g, float x, float y, float ui, float realScale, float alpha)
+        static void DrawCursorHalo(Graphics g, float x, float y, float realScale, float ui, float alpha, int now)
+        {
+            if (alpha <= 0.004f) return;
+            float fx = Math.Max(ui, 0.85f);
+            int target = CursorTargetPx(realScale);
+            float rad = Math.Max(11.5f * fx, target * 0.68f);
+            int button = dragging ? dragButton : 0;
+            int pulse = dragging ? (int)(26 * (0.5 + 0.5 * Math.Sin(now * 0.013))) : 0;
+            int baseA = (int)Math.Round(alpha * (dragging ? 150 : 112));
+            fxFill.Color = Accent(button, Math.Min(255, baseA / 3));
+            g.FillEllipse(fxFill, x - rad, y - rad, rad * 2f, rad * 2f);
+            glowPen.Color = Accent(button, Math.Min(255, baseA / 2 + pulse / 3));
+            glowPen.Width = Math.Max(2.6f, 5.0f * fx);
+            g.DrawEllipse(glowPen, x - rad, y - rad, rad * 2f, rad * 2f);
+            ringPen.Color = Accent(button, Math.Min(255, baseA + 24 + pulse));
+            ringPen.Width = Math.Max(1.5f, 1.9f * fx);
+            g.DrawEllipse(ringPen, x - rad, y - rad, rad * 2f, rad * 2f);
+        }
+
+        static void DrawCursor(Graphics g, float x, float y, float ui, float realScale, float alpha, float press)
         {
             // f57：显示尺寸跟真实缩放走；源帧取「≥ target 的最小档」，再把该帧缩到 target。
             int target = CursorTargetPx(realScale);
+            if (press < 0.999f)
+            {
+                target = (int)Math.Round(target * press);
+                if (target < 8) target = 8;
+            }
             IntPtr h = GetCursorIcon(CursorFrameIndex(target));
             if (h == IntPtr.Zero)
             {
@@ -6786,27 +6963,210 @@ static class P
             g.DrawPolygon(arrowEdge, arrowPts);
         }
 
+        // f79：拖动轨迹 ==== 发光宽线 + 主色线 + 内部高光 + 流动箭头 + 起点/抓取点/终点爆发
+        static void DrawDragRibbon(Graphics g, int now, float ui)
+        {
+            if (dragT0 == 0 || dragDur <= 0) return;
+            int endTick = dragEndAt != 0 ? dragEndAt : dragT0 + dragDur;
+            if (now < dragT0) return;
+            float fade = 1f;
+            if (!dragging && dragEndAt != 0 && now > dragEndAt)
+            {
+                float q = (now - dragEndAt) / (float)DragFadeMs;
+                if (q >= 1f) return;
+                fade = 1f - q;
+            }
+            float fx = Math.Max(ui, 0.85f);
+            PointF s = cursor.ToLayer(dragFromX, dragFromY);
+            PointF e = cursor.ToLayer(dragToX, dragToY);
+            PointF c = cursor.ToLayer(cx, cy);
+            float dfx = e.X - s.X, dfy = e.Y - s.Y;
+            float dist = (float)Math.Sqrt(dfx * dfx + dfy * dfy);
+            PointF head = (dragging && now <= endTick) ? c : e;
+
+            // 底层柔光
+            dragGlowPen.StartCap = LineCap.Round; dragGlowPen.EndCap = LineCap.Round;
+            dragGlowPen.Color = Accent(dragButton, (int)(72 * fade));
+            dragGlowPen.Width = Math.Max(5f, 9f * fx);
+            g.DrawLine(dragGlowPen, s, head);
+            // 主轨迹
+            dragCorePen.StartCap = LineCap.Round; dragCorePen.EndCap = LineCap.Round;
+            dragCorePen.Color = Accent(dragButton, (int)(226 * fade));
+            dragCorePen.Width = Math.Max(2.2f, 2.9f * fx);
+            g.DrawLine(dragCorePen, s, head);
+            // 内层高光
+            dragThinPen.Color = Color.FromArgb((int)(185 * fade), 255, 255, 255);
+            dragThinPen.Width = Math.Max(0.9f, 1.1f * fx);
+            g.DrawLine(dragThinPen, s, head);
+
+            // 起点标记
+            float r0 = Math.Max(2.4f, 4.4f * fx);
+            dragDotBrush.Color = Accent(dragButton, (int)(235 * fade));
+            g.FillEllipse(dragDotBrush, s.X - r0, s.Y - r0, r0 * 2f, r0 * 2f);
+            dragThinPen.Color = Color.FromArgb((int)(170 * fade), 255, 255, 255);
+            dragThinPen.Width = Math.Max(1f, 1.5f * fx);
+            g.DrawEllipse(dragThinPen, s.X - r0, s.Y - r0, r0 * 2f, r0 * 2f);
+
+            if (dragging)
+            {
+                // 沿轨迹流动的箭头
+                if (dist > 26f)
+                {
+                    float ux = dfx / dist, uy = dfy / dist;
+                    float px = -uy, py = ux;
+                    float phase = (now % 700) / 700f;
+                    dragChevPen.StartCap = LineCap.Round; dragChevPen.EndCap = LineCap.Round;
+                    dragChevPen.Width = Math.Max(1.6f, 2.2f * fx);
+                    for (int k = 0; k < 3; k++)
+                    {
+                        float t = (phase + k / 3f) % 1f;
+                        float mx = s.X + (c.X - s.X) * t, my = s.Y + (c.Y - s.Y) * t;
+                        float sz = Math.Max(3.6f, 5.4f * fx);
+                        chevPts[0] = new PointF(mx - ux * sz * 0.7f + px * sz, my - uy * sz * 0.7f + py * sz);
+                        chevPts[1] = new PointF(mx + ux * sz * 0.7f, my + uy * sz * 0.7f);
+                        chevPts[2] = new PointF(mx - ux * sz * 0.7f - px * sz, my - uy * sz * 0.7f - py * sz);
+                        float ca = 225f * fade * (0.45f + 0.55f * t);
+                        dragChevPen.Color = Accent(dragButton, (int)ca);
+                        g.DrawLines(dragChevPen, chevPts);
+                    }
+                }
+                // 当前抓取点脉冲圈
+                float pulse = 0.5f + 0.5f * (float)Math.Sin(now * 0.014);
+                float rr = (8.5f + 3.5f * pulse) * fx;
+                glowPen.Color = Accent(dragButton, (int)(70 + 40 * pulse));
+                glowPen.Width = Math.Max(3f, 5.5f * fx);
+                g.DrawEllipse(glowPen, c.X - rr, c.Y - rr, rr * 2f, rr * 2f);
+                ringPen.Color = Accent(dragButton, (int)(170 + 70 * pulse));
+                ringPen.Width = Math.Max(1.8f, 2.2f * fx);
+                g.DrawEllipse(ringPen, c.X - rr, c.Y - rr, rr * 2f, rr * 2f);
+            }
+            else if (dragEndAt != 0 && now >= dragEndAt)
+            {
+                // 松手：终点双圈扩散
+                float q = (now - dragEndAt) / (float)DragFadeMs;
+                if (q < 0f) q = 0f;
+                if (q < 1f)
+                {
+                    float ex = EaseOutCubic(q);
+                    float rr = (8f + 24f * ex) * fx;
+                    int a = (int)(230 * Math.Pow(1.0 - q, 1.25));
+                    ringPen.Color = Accent(dragButton, a);
+                    ringPen.Width = Math.Max(1.8f, 2.4f * fx);
+                    g.DrawEllipse(ringPen, e.X - rr, e.Y - rr, rr * 2f, rr * 2f);
+                    float rr2 = (4f + 14f * ex) * fx;
+                    int a2 = (int)(170 * Math.Pow(1.0 - q, 1.4));
+                    dragThinPen.Color = Color.FromArgb(a2, 255, 255, 255);
+                    dragThinPen.Width = Math.Max(1.1f, 1.6f * fx);
+                    g.DrawEllipse(dragThinPen, e.X - rr2, e.Y - rr2, rr2 * 2f, rr2 * 2f);
+                    dragDotBrush.Color = Accent(dragButton, (int)(210 * (1f - q)));
+                    float r1 = Math.Max(2.2f, 3.6f * fx);
+                    g.FillEllipse(dragDotBrush, e.X - r1, e.Y - r1, r1 * 2f, r1 * 2f);
+                }
+            }
+        }
+
+        // f79：移动拖影（最近 12 个采样点，按时间衰减）
+        static void DrawTrail(Graphics g, int now, float ui)
+        {
+            if (trailN < 1) return;
+            float fx = Math.Max(ui, 0.85f);
+            int button = (dragging || (dragEndAt != 0 && now - dragEndAt < DragFadeMs)) ? dragButton : 0;
+            trailPen.StartCap = LineCap.Round;
+            trailPen.EndCap = LineCap.Round;
+            trailPen.LineJoin = LineJoin.Round;
+            bool any = false;
+            for (int i = 1; i < trailN; i++)
+            {
+                int age = now - trailT[i];
+                if (age < 0) age = 0;
+                if (age > TrailMs) continue;
+                float rec = 1f - age / (float)TrailMs;
+                float a = 190f * rec * rec;
+                if (a <= 2f) continue;
+                PointF p1 = cursor.ToLayer(trailX[i - 1], trailY[i - 1]);
+                PointF p2 = cursor.ToLayer(trailX[i], trailY[i]);
+                trailPen.Color = Accent(button, (int)a);
+                trailPen.Width = Math.Max(1.2f, (1.2f + 3.2f * rec) * fx);
+                g.DrawLine(trailPen, p1, p2);
+                any = true;
+            }
+            if (!any) return;
+            int last = trailN - 1;
+            int ageL = now - trailT[last];
+            if (ageL >= 0 && ageL <= TrailMs)
+            {
+                float rec = 1f - ageL / (float)TrailMs;
+                PointF p = cursor.ToLayer(trailX[last], trailY[last]);
+                float rr = Math.Max(1.6f, (2.2f + 2.8f * rec) * fx);
+                dragDotBrush.Color = Accent(button, (int)(210f * rec));
+                g.FillEllipse(dragDotBrush, p.X - rr, p.Y - rr, rr * 2f, rr * 2f);
+            }
+        }
+
+        // f79：点击特效 ==== 青蓝/橙/紫主色 + 双圈 + 中心闪光 + 八向火花
         static void DrawRipple(Graphics g, Ripple r, int now, float ui)
         {
             int el = now - r.T0;
             if (el < 0 || el >= RippleMs) return;
             float p = el / (float)RippleMs;
+            float e = EaseOutCubic(p);
+            float fade = (float)Math.Pow(1.0 - p, 1.15);
+            float fx = Math.Max(ui, 0.85f);
             PointF c = cursor.ToLayer(r.X, r.Y);
-            // f56：用户只嫌光标丑、没要求取消动画，但真实 .cur 箭头已足够醒目，
-            // 双圈涟漪改为「一圈很淡」+ 保留点击 1px 下沉，避免继续画麻烦图形。
-            DrawRing(g, c.X, c.Y, p, ui);
-        }
 
-        static void DrawRing(Graphics g, float x, float y, float q, float ui)
-        {
-            if (q <= 0f || q >= 1f) return;
-            float e = EaseOutCubic(q);
-            float rad = (8f + 12f * e) * ui;                         // 半径 8 → 20（基准）
-            int a = (int)Math.Round(58.0 * Math.Pow(1.0 - q, 1.25));  // f56：alpha 58 → 0（很淡）
-            if (a <= 2) return;
-            ringPen.Color = Color.FromArgb(a, 255, 255, 255);
-            ringPen.Width = Math.Max(1f, 1.4f * ui);
-            g.DrawEllipse(ringPen, x - rad, y - rad, rad * 2f, rad * 2f);
+            // 中心柔光闪光（前 45%）
+            if (p < 0.45f)
+            {
+                float q = p / 0.45f;
+                float rad = (5f + 13f * q) * fx;
+                fxFill.Color = Accent(r.Button, (int)(105 * (1f - q)));
+                g.FillEllipse(fxFill, c.X - rad, c.Y - rad, rad * 2f, rad * 2f);
+            }
+            // 外发光主环
+            float rad1 = (9f + 32f * e) * fx;
+            glowPen.Color = Accent(r.Button, (int)(55 * fade));
+            glowPen.Width = Math.Max(3f, 6.5f * fx);
+            g.DrawEllipse(glowPen, c.X - rad1, c.Y - rad1, rad1 * 2f, rad1 * 2f);
+            ringPen.Color = Accent(r.Button, (int)(238 * fade));
+            ringPen.Width = Math.Max(1.8f, 2.4f * fx);
+            g.DrawEllipse(ringPen, c.X - rad1, c.Y - rad1, rad1 * 2f, rad1 * 2f);
+            // 延迟第二圈
+            if (p > 0.14f)
+            {
+                float p2 = (p - 0.14f) / 0.86f;
+                float e2 = EaseOutCubic(p2);
+                float fade2 = (float)Math.Pow(1.0 - p2, 1.45);
+                float rad2 = (5f + 23f * e2) * fx;
+                dragThinPen.Color = Accent(r.Button, (int)(185 * fade2));
+                dragThinPen.Width = Math.Max(1.2f, 1.7f * fx);
+                g.DrawEllipse(dragThinPen, c.X - rad2, c.Y - rad2, rad2 * 2f, rad2 * 2f);
+            }
+            // 八向火花
+            if (p < 0.82f)
+            {
+                float sa = (float)Math.Pow(1.0 - p / 0.82f, 1.45);
+                sparkPen.StartCap = LineCap.Round; sparkPen.EndCap = LineCap.Round;
+                sparkPen.Width = Math.Max(1.3f, 1.9f * fx);
+                sparkPen.Color = Accent(r.Button, (int)(230 * sa));
+                float rIn = (13f + 27f * e) * fx;
+                float len = (5.5f + 7.5f * (1f - p)) * fx;
+                for (int i = 0; i < 8; i++)
+                {
+                    double ang = i * Math.PI / 4.0 + Math.PI / 8.0;
+                    float ux = (float)Math.Cos(ang), uy = (float)Math.Sin(ang);
+                    sparkPts[0] = new PointF(c.X + ux * rIn, c.Y + uy * rIn);
+                    sparkPts[1] = new PointF(c.X + ux * (rIn + len), c.Y + uy * (rIn + len));
+                    g.DrawLines(sparkPen, sparkPts);
+                }
+            }
+            // 中心白点
+            if (p < 0.5f)
+            {
+                float q = p / 0.5f;
+                float cr = Math.Max(1.2f, 3.6f * (1f - q) * fx);
+                dragDotBrush.Color = Color.FromArgb((int)(230 * (1f - q)), 255, 255, 255);
+                g.FillEllipse(dragDotBrush, c.X - cr, c.Y - cr, cr * 2f, cr * 2f);
+            }
         }
 
         static void DrawScroll(Graphics g, ScrollFx s, int now, float ui)
@@ -6818,19 +7178,39 @@ static class P
             float fade = p < 0.15f ? p / 0.15f : (1f - p) / 0.55f;   // 前 15% 淡入、后 55% 淡出
             if (fade > 1f) fade = 1f;
             if (fade < 0f) fade = 0f;
-            int a = (int)Math.Round(220.0 * fade);
+            int a = (int)Math.Round(238.0 * fade);
             if (a <= 2) return;
+            float fx = Math.Max(ui, 0.85f);
             PointF c = cursor.ToLayer(s.X, s.Y);
-            float x0 = c.X + 16f * ui;                       // 光标右侧
-            float y0 = c.Y - s.Dir * (11f * ui * e);         // 位移
-            float half = 4.4f * ui;
-            float dh = 4.8f * ui;
+            float x0 = c.X + 19f * fx;                       // 光标右侧
+            float y0 = c.Y - s.Dir * (12f * fx * e);         // 位移
+            float half = 4.8f * fx;
+            float dh = 5.2f * fx;
             float tail = dh * 2.0f;
-            scrollPen.Color = Color.FromArgb(a, 255, 255, 255);
-            scrollPen.Width = Math.Max(1.4f, 2.0f * ui);
+            scrollPen.Color = Color.FromArgb(a * 70 / 255, 0, 0, 0);
+            scrollPen.Width = Math.Max(3.2f, 4.4f * fx);
             scrollPen.StartCap = LineCap.Round;
             scrollPen.EndCap = LineCap.Round;
             scrollPen.LineJoin = LineJoin.Round;
+            float ox = 1.2f * fx, oy = 1.2f * fx;
+            if (s.Dir > 0)
+            {
+                chevPts[0] = new PointF(x0 - half + ox, y0 + dh + oy);
+                chevPts[1] = new PointF(x0 + ox, y0 + oy);
+                chevPts[2] = new PointF(x0 + half + ox, y0 + dh + oy);
+                g.DrawLines(scrollPen, chevPts);
+                g.DrawLine(scrollPen, x0 + ox, y0 + oy, x0 + ox, y0 + tail + oy);
+            }
+            else
+            {
+                chevPts[0] = new PointF(x0 - half + ox, y0 - dh + oy);
+                chevPts[1] = new PointF(x0 + ox, y0 + oy);
+                chevPts[2] = new PointF(x0 + half + ox, y0 - dh + oy);
+                g.DrawLines(scrollPen, chevPts);
+                g.DrawLine(scrollPen, x0 + ox, y0 + oy, x0 + ox, y0 - tail + oy);
+            }
+            scrollPen.Color = Accent(0, a);
+            scrollPen.Width = Math.Max(1.8f, 2.4f * fx);
             if (s.Dir > 0)
             {
                 chevPts[0] = new PointF(x0 - half, y0 + dh);

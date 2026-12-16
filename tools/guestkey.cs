@@ -8,6 +8,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32;
 
 static class GuestKey
 {
@@ -33,7 +34,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f77-settings";
+    const string BuildTag = "f79-anim";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -334,6 +335,27 @@ static class GuestKey
         ins[0] = MouseInput(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
         ins[1] = MouseInput(nx, ny, MOUSEEVENTF_WHEEL, d * WHEEL_DELTA);
         SendEvents(ins, "W");
+    }
+
+    /// <summary>f79 DRAG：MD → 分步移动（每步 delayMs）→ MU。用于滑块/物体/窗口的真实拖拽。</summary>
+    static void DoDrag(int nx1, int ny1, int nx2, int ny2, int b, int steps, int delayMs)
+    {
+        if (steps < 4) steps = 4;
+        if (steps > 80) steps = 80;
+        if (delayMs < 5) delayMs = 5;
+        if (delayMs > 60) delayMs = 60;
+        DoButton(nx1, ny1, b, true);
+        for (int i = 1; i <= steps; i++)
+        {
+            Thread.Sleep(delayMs);
+            float t = i / (float)steps;
+            int mx = ClampCoord((int)Math.Round(nx1 + (nx2 - nx1) * t));
+            int my = ClampCoord((int)Math.Round(ny1 + (ny2 - ny1) * t));
+            var ins = new INPUT[1];
+            ins[0] = MouseInput(mx, my, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+            SendEvents(ins, "M");
+        }
+        DoButton(nx2, ny2, b, false);
     }
 
     /// <summary>
@@ -1319,6 +1341,200 @@ static class GuestKey
         catch (Exception e) { Log("DIALOGGUARD start failed " + e.GetType().Name + " " + e.Message); }
     }
 
+    // ==================================================================
+    // f79：开机启动项守卫（杀毒软件抢跑进虚拟桌面 → 主桌面托盘消失）
+    //   子会话用同一用户登录，Windows 会把 HKCU/HKLM Run、启动文件夹、计划任务等
+    //   开机启动项再跑一遍；腾讯电脑管家这类单实例/托盘软件在子会话起来后会接管
+    //   单实例，导致主桌面的托盘图标消失，只能手动重开。
+    //   guestkey 经 UserInitMprLogonScript 启动，早于 Explorer 处理启动项。
+    //   这里在登录后的前 18 秒内高频轮询：只杀「本会话里、非系统路径、与主会话
+    //   重名且没有可见主窗口」的进程（典型=托盘/后台安全软件），以及启动项同名
+    //   进程；不碰 Blender/Edge/控制台等有窗口或白名单程序。
+    // ==================================================================
+    static readonly HashSet<string> StartupShieldAllow = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer", "dwm", "taskhostw", "taskhost", "ctfmon", "sihost", "shellexperiencehost",
+        "startmenuexperiencehost", "searchhost", "searchapp", "searchui", "textinputhost",
+        "runtimebroker", "applicationframehost", "dllhost", "spoolsv", "winlogon", "logonui",
+        "userinit", "guestkey", "rdpclip", "fontdrvhost", "lsass", "csrss", "smss", "services",
+        "wininit", "conhost", "lockapp", "widgets", "widgetservice", "backgroundtaskhost",
+        "systemsettings", "smartscreen", "credentialuibroker", "searchprotocolhost", "searchfilterhost",
+        "msmpeng", "nissrv", "securityhealthservice", "rundll32", "regsvr32",
+        "python", "pythonw", "node", "nodejs", "cmd", "powershell", "pwsh", "git", "bash", "wsl",
+        "wslhost", "java", "javaw", "msedge", "msedgewebview2", "chrome", "firefox", "blender",
+        "chsime", "tabtip"
+    };
+
+    static void AddStartupCommandName(string raw, HashSet<string> names)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(raw)) return;
+            string s = Environment.ExpandEnvironmentVariables(raw.Trim());
+            if (s.Length == 0) return;
+            string path = "";
+            if (s[0] == '"')
+            {
+                int q = s.IndexOf('"', 1);
+                if (q > 1) path = s.Substring(1, q - 1);
+            }
+            else
+            {
+                int idx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                if (idx > 0) path = s.Substring(0, idx + 4);
+            }
+            if (path.Length == 0) return;
+            string n = Path.GetFileNameWithoutExtension(path.Trim());
+            if (!string.IsNullOrEmpty(n)) names.Add(n);
+        }
+        catch { }
+    }
+
+    static void AddRunKeyNames(RegistryKey root, string subKey, HashSet<string> names)
+    {
+        try
+        {
+            using (var k = root.OpenSubKey(subKey, false))
+            {
+                if (k == null) return;
+                foreach (string vn in k.GetValueNames())
+                {
+                    object v = k.GetValue(vn);
+                    if (v == null) continue;
+                    string s = v as string;
+                    if (s == null) s = v.ToString();
+                    AddStartupCommandName(s, names);
+                }
+            }
+        }
+        catch { }
+    }
+
+    static void AddStartupFolderNames(string folder, HashSet<string> names)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
+            foreach (string f in Directory.GetFiles(folder))
+            {
+                try
+                {
+                    string n = Path.GetFileNameWithoutExtension(f);
+                    if (!string.IsNullOrEmpty(n)) names.Add(n);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    static HashSet<string> CollectStartupShieldNames()
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int mySid = Process.GetCurrentProcess().SessionId;
+        // 主会话（以及其它非本会话）里正在运行的进程名：托盘/后台安全软件在列。
+        Process[] all = null;
+        try { all = Process.GetProcesses(); } catch { all = null; }
+        if (all != null)
+        {
+            foreach (var p in all)
+            {
+                try
+                {
+                    if (p.SessionId == mySid || p.SessionId == 0) continue;
+                    string n = p.ProcessName;
+                    if (!string.IsNullOrEmpty(n)) names.Add(n);
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+        }
+        // 开机启动项（Run / RunOnce / 启动文件夹）的同名进程也纳入（即便主会话没在跑）。
+        AddRunKeyNames(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Run", names);
+        AddRunKeyNames(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\RunOnce", names);
+        AddRunKeyNames(Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Run", names);
+        AddRunKeyNames(Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\RunOnce", names);
+        AddRunKeyNames(Registry.LocalMachine, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", names);
+        AddRunKeyNames(Registry.LocalMachine, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", names);
+        AddStartupFolderNames(Environment.GetFolderPath(Environment.SpecialFolder.Startup), names);
+        AddStartupFolderNames(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup), names);
+        return names;
+    }
+
+    static void StartupShieldLoop()
+    {
+        int mySid = Process.GetCurrentProcess().SessionId;
+        int myPid = Process.GetCurrentProcess().Id;
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!winDir.EndsWith("\\")) winDir += "\\";
+        var names = CollectStartupShieldNames();
+        var killed = new HashSet<int>();
+        var failed = new HashSet<int>();
+        int totalKilled = 0;
+        int begin = Environment.TickCount;
+        // f79：Run/Startup 启动项会被系统延迟到登录后 10~25s 才拉起（实测探针托盘在 guestkey
+        // 启动约 7s 后才出现），18s 窗口可能漏掉拖得更晚的安全软件托盘；延到 32s，
+        // 前 8s 保持 50ms 高频、之后降为 120ms，避免长时间高频扫描开销。
+        const int WindowMs = 32000;
+        while (Environment.TickCount - begin < WindowMs)
+        {
+            Process[] all = null;
+            try { all = Process.GetProcesses(); } catch { all = null; }
+            if (all != null)
+            {
+                foreach (var p in all)
+                {
+                    try
+                    {
+                        int pid, sid;
+                        string name;
+                        try { pid = p.Id; sid = p.SessionId; name = p.ProcessName; }
+                        catch { continue; }
+                        if (sid != mySid || pid == myPid) continue;
+                        if (string.IsNullOrEmpty(name)) continue;
+                        if (StartupShieldAllow.Contains(name)) continue;
+                        if (!names.Contains(name)) continue;
+                        if (killed.Contains(pid) || failed.Contains(pid)) continue;
+                        string path = "";
+                        try { path = p.MainModule.FileName; } catch { }
+                        if (path.Length > 0 && path.StartsWith(winDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        bool hasWindow = false;
+                        try { hasWindow = p.MainWindowHandle != IntPtr.Zero; } catch { }
+                        if (hasWindow) continue;   // 有可见主窗口的（Blender/记事本等）不杀
+                        p.Kill();
+                        killed.Add(pid);
+                        totalKilled++;
+                        Log("STARTUPGUARD killed name=" + name + " pid=" + pid + " session=" + sid + " path=" + path);
+                    }
+                    catch (Exception e)
+                    {
+                        int pid2 = 0;
+                        try { pid2 = p.Id; } catch { }
+                        if (pid2 != 0 && failed.Add(pid2))
+                            Log("STARTUPGUARD kill failed pid=" + pid2 + " " + e.GetType().Name + " " + e.Message);
+                    }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            int elapsed = Environment.TickCount - begin;
+            Thread.Sleep(elapsed < 8000 ? 50 : 120);
+        }
+        Log("STARTUPGUARD finished killed=" + totalKilled + " candidates=" + names.Count + " sid=" + mySid);
+    }
+
+    static void StartStartupShield()
+    {
+        try
+        {
+            var t = new Thread(StartupShieldLoop);
+            t.IsBackground = true;
+            t.Name = "startup-shield";
+            t.Start();
+            Log("STARTUPGUARD started sid=" + Process.GetCurrentProcess().SessionId);
+        }
+        catch (Exception e) { Log("STARTUPGUARD start failed " + e.GetType().Name + " " + e.Message); }
+    }
+
     /// <summary>
     /// 自动化命令分发入口。f41 起新增自动化命令、f43 KILLAPPS、f59 EDGE、
     /// f60 FIXEDGE 均走这里；PING 保持"无副作用"语义（仅记存活），
@@ -1339,7 +1555,7 @@ static class GuestKey
         if (head == "TX") { DoType(rest); return; }
 
         string[] p = rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-        int nx, ny, b, d, vk;
+        int nx, ny, nx2, ny2, b, d, vk;
         switch (head)
         {
             case "M":
@@ -1375,6 +1591,22 @@ static class GuestKey
                     Log("automation " + head + " nx=" + nx + " ny=" + ny + " b=" + b);
                 }
                 else Log("automation BAD " + head + ": " + cmd);
+                break;
+
+            case "DRAG":
+                if (p.Length >= 4 && TryInt(p[0], out nx) && TryInt(p[1], out ny)
+                    && TryInt(p[2], out nx2) && TryInt(p[3], out ny2))
+                {
+                    b = 0; int steps = 22; int delay = 20;
+                    if (p.Length >= 5 && !TryInt(p[4], out b)) { Log("automation BAD DRAG button: " + cmd); break; }
+                    if (p.Length >= 6 && !TryInt(p[5], out steps)) steps = 22;
+                    if (p.Length >= 7 && !TryInt(p[6], out delay)) delay = 20;
+                    nx = ClampCoord(nx); ny = ClampCoord(ny);
+                    nx2 = ClampCoord(nx2); ny2 = ClampCoord(ny2);
+                    DoDrag(nx, ny, nx2, ny2, b, steps, delay);
+                    Log("automation DRAG " + nx + "," + ny + " -> " + nx2 + "," + ny2 + " b=" + b + " steps=" + steps + " delay=" + delay);
+                }
+                else Log("automation BAD DRAG: " + cmd);
                 break;
 
             case "W":
@@ -1446,6 +1678,9 @@ static class GuestKey
             // f74：拿到单实例锁后**第一件事**起弹窗守卫，把日志/标记/DPI 落盘放到后面，
             // 尽可能早几十毫秒进入 100ms 轮询。
             StartDesktopDialogGuard();
+            // f79：紧接着起开机启动项守卫（早于 Explorer 处理 Run/启动文件夹），
+            // 防止杀毒软件/托盘软件在子会话里再起一份抢走主桌面单实例。
+            StartStartupShield();
             Log("start session " + me + " console " + console);
             WriteRuntimeMarker(me); // f71：先落运行标记，宿主据此识别「这间子会话跑的是哪版」
             WriteSessionDpi((int)me); // f72：把子里真实 DPI 写盘，供宿主核对图标网格是否 1:1
@@ -1455,7 +1690,7 @@ static class GuestKey
             // f62/残留兜底：版本戳 f62-edge；命令清单仍不变，FIXEDGE 加 patch 被拒删除兜底。
             // f63/图标重建兜底：版本戳 f63-edge；命令清单仍不变，FIXEDGE 扫描后加
             // 「用户桌面无 Edge .lnk 时从 Start Menu 母本重建」分支（需重登一次生效）。
-            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
+            Log("guestkey build " + BuildTag + " cmds=WIN,WINUP,ALTDOWN,ALTUP,TABDOWN,TABUP,F4DOWN,F4UP,ALTTAB,M,MC,MD,MU,DRAG,W,TX,KD,KU,KILLAPPS,EDGE,FIXEDGE,PING");
             StartEdgeGuard(); // f61：失败只记日志，绝不影响管道命令与既有自动化
             StartEdgeLaunchGuardPoll(); // f64：非管理员可用的默认 profile Edge 轮询拦截（开始菜单固定项/任意启动路径）
             while (true)
