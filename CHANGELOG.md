@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 · f78（2026-12-16 点「新建会话」后的空白新对话页右上角没有圆点，只能回旧对话关闭虚拟桌面）
+
+- **根因（`client.js` `dotAnchor()`）**：新建会话尚未发第一条消息时，DSH 使用居中的欢迎/输入页布局，对话区右上角只有「打开右侧边栏」按钮，**没有「更多操作」⋮**。原锚点逻辑只认「更多操作/更多/More」或「⋮ 左侧同排按钮」，而「打开右侧边栏」被 `SIDE_DOCK_LABEL_RE` 排除，导致 `dotAnchor()` 返回 `null` → `tickDot()` 每帧 `hideDot()`；虚拟桌面宿主仍在运行，但新对话页右上角看不到圆点，只能回到旧对话或设置里关闭。发第一条消息后 DSH 渲染出带 ⋮ 的会话头，圆点才会自行回来。
+- **修复**：`dotAnchor()` 在找不到「更多操作」时增加角落兜底：取对话区（`right <= convRight + 2`）右上角 `top < 110`、`right > innerWidth * 0.5` 最靠右的可见小按钮（空白页即「打开右侧边栏」）作为锚点，`dotAnchorIsMore=false`，圆点落在其左侧，位置与普通对话顶栏一致。原有设置面板隐藏、右侧边栏展开隐藏、离开对话页隐藏、占用锁与揭示动画等逻辑不变；发第一条消息后仍自动切回原「⋮ 左侧」锚点。
+- 仅改 `client.js`，宿主构建仍为 `f77-settings`；`package.json` 0.5.33。
+- **验证**：真实 DSH 页面（CDP）复现：旧对话圆点正常 → 点「新建会话」空白页后原逻辑 `anchor:null`、`dotDisplay:none`；修复后同一空白页 `anchor` 命中「打开右侧边栏」、圆点 `display:flex` 可见，点击可隐藏/显示虚拟桌面；发送第一条消息进入会话页后圆点自动切回「⋮ 左侧」原位置。
+
 ## 未发布 · f77（2026-12-16 设置页点「应用」报「宿主桥接未就绪，重启 DSH 后重试」，全屏设置无法应用）
 
 - **根因（`index.js` 路由注册）**：DSH `ctx.webServer.register({kind:'exact', path})` 的 exact 路由按 **path 去重，不区分 HTTP method**。原代码对 `/dsh-virtual-desktop/settings` 连续注册了 `GET` 和 `POST` 两条：第一条 GET 成功，第二条 POST 抛 `duplicate exact route` 被 catch 里 `reuse` 静默丢弃；于是该 path 上实际只有 GET handler，前端 `POST /dsh-virtual-desktop/settings` 命中 GET handler 的 `req.method !== 'GET'` 分支返回 **405**。客户端 `request()` 把 404/405 当作「该候选 URL 无路由」继续试下一个，所有候选都 405 后 `lastError` 为空，抛出误导文案「宿主桥接未就绪，重启 DSH 后重试」。`plugin.log` 每次启动都有 `route already registered, reuse: /dsh-virtual-desktop/settings` 正是此问题。

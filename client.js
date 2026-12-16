@@ -1138,7 +1138,25 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
                 })
                 .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0] || null
             }
-            if (!more) return null
+            // f78（用户 bug：点「新建会话」后的空白新对话页右上角没有圆点）：新对话刚打开
+            // 还没发消息时，DSH 用居中的欢迎/输入布局，右上角只有「打开右侧边栏」等控件，
+            // 没有「更多操作」⋮，上面两条锚点路径都找不到东西 → dotAnchor 返回 null →
+            // tickDot 每帧 hideDot()，桌面却仍由旧对话占着显示。这里兜底取对话区右上角
+            // 最靠右的可见小按钮（打开右侧边栏/新标签页等）当锚点，圆点落在它左侧，
+            // 位置与普通对话顶栏一致；设置面板/右侧栏展开/离开对话页等既有闸门不变。
+            // 发第一条消息后 DSH 长出带 ⋮ 的会话头，下一帧自然切回原锚点算法。
+            if (!more) {
+              const corner = topEls
+                .filter((el) => el.matches?.('button, [role="button"]'))
+                .filter((el) => {
+                  const r = el.getBoundingClientRect()
+                  return r.width >= 16 && r.width <= 64 && r.height >= 16 && r.height <= 48 &&
+                    r.top >= 0 && r.top < 110 && r.right <= convRight + 2 && r.right > innerWidth * 0.5
+                })
+                .sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)[0] || null
+              if (corner) { dotAnchorIsMore = false; return corner }
+              return null
+            }
             const mr = more.getBoundingClientRect()
             if (!mr.width || !mr.height) { dotAnchorIsMore = true; return more }
             const sameRow = (el, tol) => {
