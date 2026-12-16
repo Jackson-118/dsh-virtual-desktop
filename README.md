@@ -44,7 +44,7 @@
 
 > **关于 Git**：DSH 从 GitHub 仓库地址安装插件时需要用 `git` 命令拉取。若 DSH 提示找不到 git，请先安装 Git for Windows，并确保 `git` 在系统 `PATH` 中（安装时选默认的「Git from the command line and also from 3rd-party software」即可），然后再重新添加。
 
-> **从哪里装才不会缺文件**：请通过上面的 GitHub 仓库地址（或之后的 npm 包名）让 DSH 自己安装，插件文件由 DSH 放在它的 `node_modules` 里统一管理。不要手动把仓库复制到 `C:\Users\你的用户名\.dsh\plugins\` 再用本地目录方式安装 —— 那个目录一旦被移动或清理，DSH 就会报 `ENOENT: no such file or directory, open '...\.dsh\plugins\dsh-virtual-desktop\index.js'`。如果已经遇到这个报错：先在插件页卸载旧条目，再按上面的步骤用 GitHub 地址重新安装一次即可，之后不会再出现。
+> **从哪里装才不会缺文件**：请通过上面的 GitHub 仓库地址（或 npm 包名 `@manbaout-08/dsh-virtual-desktop`）让 DSH 自己安装，插件文件由 DSH 放在它的 `node_modules` 里统一管理。不要手动把仓库复制到 `C:\Users\你的用户名\.dsh\plugins\` 再用本地目录方式安装 —— 那个目录一旦被移动或清理，DSH 就会报 `ENOENT: no such file or directory, open '...\.dsh\plugins\dsh-virtual-desktop\index.js'`。如果已经遇到这个报错：先在插件页卸载旧条目，再按上面的步骤用 GitHub 地址重新安装一次即可，之后不会再出现。
 
 ### 安装后确认
 
