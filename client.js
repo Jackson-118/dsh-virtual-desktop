@@ -576,7 +576,11 @@ button[data-dvd-entry="1"].dvd-nav-on{background:#ebeff4!important}
               x: Math.round(window.screenX + borderX),
               y: Math.round(window.screenY) + top,
               w,
-              h: h - top
+              h: h - top,
+              // f70：顶栏占视口的比例（千分比）。高 DPI / 页面缩放下前端视口 CSS 像素
+              // 可能只有宿主窗口的 1/1.6（150% 机器实测 area 1184×772 vs DSH 1921×1232），
+              // 宿主按「真实客户区 + 这个比例」重建活动区，比例不受缩放影响。
+              tf: Math.round((top / Math.max(1, h)) * 1000)
             }
             // rect 仅作初始落点（area 右下角），用户随后可在 DSH 客户区内任意拖动
             const rect = {

@@ -257,6 +257,8 @@ function writeUi({ mode, rect, area, reset }) {
     ay: Number(area?.y ?? cur.ay ?? 0),
     aw: Number(area?.w ?? cur.aw ?? 0),
     ah: Number(area?.h ?? cur.ah ?? 0),
+    // f70：顶栏占视口高度千分比（缩放无关）。缺省 -1 = 旧前端，未上报。
+    atf: Number(area?.tf ?? cur.atf ?? -1),
     reset: reset ? 1 : 0,
     at: Date.now()
   }

@@ -1,6 +1,7 @@
 // guestkey.cs — 在子会话里接收宿主发来的按键指令，用 SendInput 注入到子会话桌面。
 // 只允许在子会话运行；控制台会话启动会立刻退出。
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -32,7 +33,7 @@ static class GuestKey
     // 共享 —— 重建的 .lnk 会同时出现在主桌面和虚拟桌面，参数走 EdgeVD 独立 profile。
     // 子会话里在跑的旧 guestkey 对新命令静默忽略，用户必须「重登一次虚拟桌面」才会
     // 拉起这份新 guestkey；宿主会在重启时按此 tag 自动补部署到 DEPLOY 目录。
-    const string BuildTag = "f67-dialog";
+    const string BuildTag = "f70-dialog";
     const string PipeName = "dsvd_input";
     static readonly string Dir = Path.Combine(Path.GetTempPath(), "vd");
     static readonly string LogPath = Path.Combine(Dir, "guestkey.log");
@@ -48,6 +49,7 @@ static class GuestKey
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hParent, EnumWindowsProc cb, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion U; }
     [StructLayout(LayoutKind.Explicit)]
@@ -1074,16 +1076,13 @@ static class GuestKey
             }, IntPtr.Zero);
             string body = all.ToString();
 
-            // 规则 A：SystemApps 登录启动项「无法访问指定设备、路径或文件」
+            // 规则 A（f70 放宽）：标题是 \Windows\SystemApps\ 下的 exe 路径 / 含 Client.CBS /
+            // CrossDeviceResume 的 #32770 对话框 —— 这些都是 Win11 系统应用在子会话里启动失败的
+            // 报错框（正文可能是「无法访问指定设备」，也可能是别的启动错误），直接关，不看正文。
             bool sysTitle = title.IndexOf("MicrosoftWindows.Client.CBS", StringComparison.OrdinalIgnoreCase) >= 0
                          || title.IndexOf("CrossDeviceResume", StringComparison.OrdinalIgnoreCase) >= 0
                          || title.IndexOf("\\Windows\\SystemApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (sysTitle &&
-                (body.IndexOf("无法访问指定设备") >= 0 || body.IndexOf("无法访问指定的设备") >= 0
-                 || body.IndexOf("cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
-                 || body.IndexOf("you may not have appropriate permissions", StringComparison.OrdinalIgnoreCase) >= 0
-                 || body.IndexOf("Impossible d'accéder", StringComparison.OrdinalIgnoreCase) >= 0))
-                return "systemapps-access-denied";
+            if (sysTitle) return "systemapps-error-dialog:" + title;
 
             // 规则 B：开机启动 exe 在子会话里初始化失败的应用错误框（0xc0000142 等）
             bool appErrTitle = title.IndexOf("Application Error", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1097,43 +1096,162 @@ static class GuestKey
                            || body.IndexOf("0xc0000022", StringComparison.OrdinalIgnoreCase) >= 0;
             if (appErrBody && (appErrTitle || title.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) >= 0))
                 return "app-error:" + title;
+
+            // 规则 C（f70 新增）：标题是某个 exe 的完整/部分路径（C:\...\xxx.exe），正文是
+            // 「无法访问指定设备/路径或文件」「找不到」或 0xc000… 等启动失败文案 → 同类启动错误框。
+            bool pathTitle = title.IndexOf(":\\", StringComparison.Ordinal) >= 0
+                          && title.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool accessBody = body.IndexOf("无法访问指定设备") >= 0 || body.IndexOf("无法访问指定的设备") >= 0
+                           || body.IndexOf("Windows cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("cannot access the specified device", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("you may not have appropriate permissions", StringComparison.OrdinalIgnoreCase) >= 0
+                           || body.IndexOf("0xc000", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (pathTitle && accessBody) return "exe-launch-error:" + title;
             return null;
         }
         catch { return null; }
     }
 
+    static string GetWindowTitleText(IntPtr h)
+    {
+        try
+        {
+            var tb = new System.Text.StringBuilder(512);
+            GetWindowText(h, tb, tb.Capacity);
+            return tb.ToString();
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>在对话框里找「确定 / OK / 关闭」按钮（WM_CLOSE 不生效时补点一下）。</summary>
+    static IntPtr FindOkButton(IntPtr dlg)
+    {
+        IntPtr found = IntPtr.Zero;
+        try
+        {
+            EnumChildWindows(dlg, (c, l) =>
+            {
+                try
+                {
+                    var cls = new System.Text.StringBuilder(64);
+                    if (GetClassName(c, cls, cls.Capacity) == 0) return true;
+                    if (cls.ToString() != "Button") return true;
+                    string t = GetWindowTitleText(c).Trim();
+                    if (t == "确定" || t.StartsWith("确定") || t == "OK" || t == "&OK"
+                        || t == "关闭" || t == "Close" || t == "OK(O)" || t == "O确定")
+                    {
+                        found = c;
+                        return false;
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return found;
+    }
+
+    /// <summary>f70：提前结束子会话里的 CrossDeviceResume（跨设备接续）进程，少弹一个是一个。</summary>
+    static void KillCrossDeviceResumeOnce()
+    {
+        try
+        {
+            int mySid = Process.GetCurrentProcess().SessionId;
+            foreach (var p in Process.GetProcessesByName("CrossDeviceResume"))
+            {
+                try
+                {
+                    if (p.SessionId == mySid)
+                    {
+                        Log("DIALOGGUARD pre-kill CrossDeviceResume pid=" + p.Id);
+                        p.Kill();
+                    }
+                }
+                catch (Exception e) { Log("DIALOGGUARD pre-kill skipped pid=" + safePid(p) + " " + e.GetType().Name); }
+            }
+        }
+        catch (Exception e) { Log("DIALOGGUARD pre-kill failed " + e.GetType().Name); }
+    }
+    static string safePid(Process p) { try { return p.Id.ToString(); } catch { return "?"; } }
+
+    // f70：关窗升级为三段式——先 WM_CLOSE；400ms 还在就找到「确定」按钮 BM_CLICK；
+    // 1.5s 还在就结束弹框所属进程（只对已命中规则 A/B/C 的系统错误框，绝不动用户窗口）。
     static void DesktopDialogGuardLoop()
     {
+        var seen = new Dictionary<IntPtr, int>();   // hwnd -> 首次发现 tick
+        var clicked = new HashSet<IntPtr>();        // 已点过「确定」的 hwnd
         while (true)
         {
             try
             {
-                Thread.Sleep(500);
+                Thread.Sleep(300);
+                var alive = new HashSet<IntPtr>();
                 EnumWindows((h, l) =>
                 {
                     try
                     {
                         string why = DetectStartupErrorDialog(h);
-                        if (why != null)
+                        if (why == null) return true;
+                        alive.Add(h);
+                        int now = Environment.TickCount;
+                        int first;
+                        if (!seen.TryGetValue(h, out first))
                         {
-                            var tb = new System.Text.StringBuilder(512);
-                            GetWindowText(h, tb, tb.Capacity);
-                            Log("DIALOGGUARD close (" + why + ") title='" + tb.ToString() + "'");
+                            seen[h] = now;
+                            Log("DIALOGGUARD found (" + why + ") title='" + GetWindowTitleText(h) + "' -> WM_CLOSE");
                             PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);   // WM_CLOSE
+                            return true;
+                        }
+                        int age = now - first;
+                        if (age > 400 && !clicked.Contains(h))
+                        {
+                            clicked.Add(h);
+                            IntPtr btn = FindOkButton(h);
+                            if (btn != IntPtr.Zero)
+                            {
+                                Log("DIALOGGUARD still visible -> BM_CLICK ok button " + btn.ToString("X") + " title='" + GetWindowTitleText(h) + "'");
+                                PostMessage(btn, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
+                            }
+                        }
+                        if (age > 1500)
+                        {
+                            seen[h] = now + 30000;   // 退避，30s 后再试
+                            uint pid;
+                            GetWindowThreadProcessId(h, out pid);
+                            uint me = (uint)Process.GetCurrentProcess().Id;
+                            if (pid != 0 && pid != me)
+                            {
+                                try
+                                {
+                                    var p = Process.GetProcessById((int)pid);
+                                    Log("DIALOGGUARD still visible -> kill pid=" + pid + " name=" + p.ProcessName);
+                                    p.Kill();
+                                }
+                                catch (Exception ke) { Log("DIALOGGUARD kill skipped pid=" + pid + " " + ke.GetType().Name); }
+                            }
                         }
                     }
                     catch { }
                     return true;
                 }, IntPtr.Zero);
+                // 清掉已经不存在的窗口记录，防字典无限增长
+                if (seen.Count > 0)
+                {
+                    var stale = new List<IntPtr>();
+                    foreach (var k in seen.Keys) if (!alive.Contains(k)) stale.Add(k);
+                    foreach (var k in stale) { seen.Remove(k); clicked.Remove(k); }
+                }
             }
             catch (Exception ex) { Log("DIALOGGUARD loop " + ex.GetType().Name + " " + ex.Message); }
         }
     }
 
-    static void StartDesktopDialogGuard()
+    static void StartDesktopDialogGuard(bool preKill = true)
     {
         try
         {
+            if (preKill) KillCrossDeviceResumeOnce();
             var t = new Thread(DesktopDialogGuardLoop);
             t.IsBackground = true;
             t.Name = "desktop-dialog-guard";
@@ -1250,8 +1368,16 @@ static class GuestKey
         }
     }
 
-    static void Main()
+    static void Main(string[] args)
     {
+        // f70：诊断/回归入口。只跑弹窗守卫（不碰键盘/守卫线程），供任意会话验证规则与关窗链路。
+        if (args != null && args.Length > 0 && args[0] == "--guardtest")
+        {
+            Log("guestkey guardtest build " + BuildTag + " sid=" + Process.GetCurrentProcess().SessionId);
+            StartDesktopDialogGuard(false);
+            Thread.Sleep(Timeout.Infinite);
+            return;
+        }
         uint console = WTSGetActiveConsoleSessionId();
         uint me = (uint)Process.GetCurrentProcess().SessionId;
         if (me == console) { Log("skip console session " + me); return; }

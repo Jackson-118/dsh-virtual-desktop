@@ -238,7 +238,7 @@ static class P
     // f64/开始菜单固定图标兜底：guestkey 新增非管理员可用的轮询守卫（EDGEGUARD-POLL），
     // 拦截子会话内所有「默认 profile 的 Edge 浏览器主进程」并改用 EdgeVD 重启；
     // 修复从 Win11 开始菜单固定项点 Edge 静默打不开；tag 升到 f64-edge。
-    const string GuestKeyBuildTag = "f67-dialog";
+    const string GuestKeyBuildTag = "f70-dialog";
     // seq 幂等：<= lastCmdSeq 的命令直接忽略，绝不重复注入（重放一次点击 = 用户可见的错）。
     static long lastCmdSeq = 0;
     // f41/功能C：分轮投递状态。Poll() 跑在 UI 线程（WinForms Timer 200ms 的消息泵上），
@@ -413,6 +413,11 @@ static class P
     static extern bool CredRead(string target, uint type, uint flags, out IntPtr cred);
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr cred);
     [DllImport("wtsapi32.dll")] static extern bool WTSGetChildSessionId(out uint id);
+    // f70：旧版 guestkey 正在子会话里跑（文件被锁无法覆盖）时，结束那个子会话，
+    // 下次 ConnectToChildSession 会拉起新会话并让 Startup 快捷方式启动新版 guestkey。
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern IntPtr WTSOpenServer(string name);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSLogoffSession(IntPtr hServer, int sessionId, bool wait);
+    [DllImport("wtsapi32.dll")] static extern void WTSCloseServer(IntPtr hServer);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -435,6 +440,8 @@ static class P
     static Rectangle AreaBase = Rectangle.Empty;
     static Point AreaBaseOwner = Point.Empty;
     static bool AreaBaseSet;
+    // f70：前端上报的「顶栏高度 / 视口高度」千分比（缩放无关）。-1 = 未上报（旧前端）。
+    static int AreaTopFrac = -1;
     // handoff §new: the mini window itself is positioned from an ABSOLUTE
     // offset to the DSH owner, not by accumulating per-frame deltas. A missed
     // timer tick during a fast drag then self-corrects on the next tick
@@ -2059,6 +2066,57 @@ static class P
         return Rectangle.Empty;
     }
 
+    /// <summary>f70：DSH 主窗客户区（屏幕坐标，宿主自己的坐标系）。</summary>
+    static Rectangle OwnerClientRectNow()
+    {
+        try
+        {
+            if (dshOwner == IntPtr.Zero || !IsWindow(dshOwner)) return Rectangle.Empty;
+            RECT cr;
+            POINT origin = new POINT { X = 0, Y = 0 };
+            if (!GetClientRect(dshOwner, out cr) || !ClientToScreen(dshOwner, ref origin)) return Rectangle.Empty;
+            int cw = cr.R - cr.L, ch = cr.B - cr.T;
+            if (cw < 240 || ch < 160) return Rectangle.Empty;
+            return new Rectangle(origin.X, origin.Y, cw, ch);
+        }
+        catch { return Rectangle.Empty; }
+    }
+
+    // f70：把前端 area 归一化到宿主坐标系。
+    // 根因（150% 机器逐帧实测）：前端 area 的语义一直是「整个窗口视口：宽=视口宽，
+    // 高=视口高-顶栏」，但高 DPI 机上前端拿到的 CSS 像素视口只有 1200×772，而宿主
+    // 的 DSH 主窗是 1921×1232（约 1/1.6）。宿主把 1200×772 当物理坐标和主窗求交，
+    // 活动区被裁成 1184×772 —— 只有窗口左上角 61.6%，小屏拖到那块边界就拖不动。
+    // 宿主自己点得出真实客户区，所以尺寸只要明显对不上（<90% 或 >115%），就用
+    // 「真实客户区 - 顶栏(按前端上报的占比，缩放无关)」重建活动区。100% 机器比例
+    // ≈1 时完全不改，保持前端上报值。
+    static Rectangle NormalizeAreaFromFrontend(Rectangle a, int topFrac)
+    {
+        if (a.Width < 1 || a.Height < 1) return a;
+        var c = OwnerClientRectNow();
+        if (c.IsEmpty) return a;
+        int tf = (topFrac >= 0 && topFrac <= 400) ? topFrac : AreaTopFrac;
+        if (tf < 0 || tf > 400) tf = 50; // 旧前端无 atf：按 DSH 顶栏约 40/800=5% 兜底
+        int topHost = (int)Math.Round(c.Height * (tf / 1000.0));
+        if (topHost < 0) topHost = 0;
+        if (topHost > c.Height - 160) topHost = Math.Max(0, c.Height - 160);
+        var full = new Rectangle(c.Left, c.Top + topHost, c.Width, c.Height - topHost);
+        if (full.Width < 240 || full.Height < 160) return a;
+        double rw = a.Width / (double)c.Width;
+        double rh = a.Height / (double)Math.Max(1, c.Height - topHost);
+        bool mismatch = rw < 0.90 || rh < 0.90 || rw > 1.15 || rh > 1.15;
+        if (!mismatch) return a;
+        int nowTick = Environment.TickCount;
+        if (nowTick - lastAreaNormLogTick < 0 || nowTick - lastAreaNormLogTick >= 3000)
+        {
+            lastAreaNormLogTick = nowTick;
+            W_("area normalized (dpi/zoom mismatch): report=" + a + " client=" + c + " tf=" + tf
+               + " -> " + full + " ratio=" + rw.ToString("0.###") + "x" + rh.ToString("0.###"));
+        }
+        return full;
+    }
+    static int lastAreaNormLogTick;
+
     /// <summary>记下前端给的活动区，同时记下当时 DSH 主窗的位置。</summary>
     static void RebaseArea(Rectangle a, Rectangle owner)
     {
@@ -2101,8 +2159,11 @@ static class P
     // f35 fix 1: throttled diagnostic timer for incoming area reports (see ApplyUiArea).
     static int lastAreaReportLogTick;
 
-    static void ApplyUiArea(Rectangle a)
+    static void ApplyUiArea(Rectangle a, int topFrac)
     {
+        // f70：先按真实客户区归一化（高 DPI / 缩放错位时重建整窗活动区）。
+        if (topFrac >= 0 && topFrac <= 400) AreaTopFrac = topFrac;
+        a = NormalizeAreaFromFrontend(a, topFrac);
         // f35 fix 1: log every area report that reaches the host (throttled to 1/s).
         // f35 root-cause evidence (real machine, 2026-12-13): ui.json stayed frozen
         // at ax=590,ay=152,aw=1004,ah=636 (written 19:16) while the user toggled
@@ -2247,11 +2308,13 @@ static class P
             int w = GetInt(s, "w", MiniW), h = GetInt(s, "h", MiniH);
             int ax = GetInt(s, "ax", int.MinValue), ay = GetInt(s, "ay", int.MinValue);
             int aw = GetInt(s, "aw", 0), ah = GetInt(s, "ah", 0);
+            int atf = GetInt(s, "atf", -1);
             bool reset = GetInt(s, "reset", 0) == 1;
             // 前端上报的是绝对坐标；ApplyUiArea 会把它固定成「相对 DSH 主窗」的偏移，
             // 拖动时不会因为 screenX 滞后把 area 拉回旧位置，也不会和 FollowOwnerMove 双重平移。
+            // f70：atf = 顶栏占视口高度千分比，用于高 DPI 下按真实客户区重建活动区。
             if (ax != int.MinValue && ay != int.MinValue && aw > 0 && ah > 0)
-                ApplyUiArea(new Rectangle(ax, ay, aw, ah));
+                ApplyUiArea(new Rectangle(ax, ay, aw, ah), atf);
             if (x != int.MinValue && y != int.MinValue && reset && x > -10000 && y > -10000)
                 MiniRect = new Rectangle(x, y, w > 100 ? w : MiniW, h > 100 ? h : MiniH);
 
@@ -4604,6 +4667,58 @@ static class P
     /// 注意：正在运行的 guestkey.exe 被系统锁定，复制会失败 —— 只在日志里说明
     /// 「子会话重新登录后生效」，宿主不跨会话杀进程（设计 §3.6 已知约束）。
     /// </summary>
+    /// <summary>
+    /// f70：旧 guestkey 进程还活着的子会话全部注销，让被锁的 guestkey.exe 释放。
+    /// 只碰「跑着 guestkey 且不在当前会话」的会话；返回是否发起过注销。
+    /// </summary>
+    static bool LogoffStaleGuestKeySessions()
+    {
+        bool any = false;
+        try
+        {
+            int mySid = Process.GetCurrentProcess().SessionId;
+            var sids = new System.Collections.Generic.HashSet<int>();
+            foreach (var p in Process.GetProcessesByName("guestkey"))
+            {
+                try
+                {
+                    int sid = p.SessionId;
+                    if (sid > 0 && sid != mySid) sids.Add(sid);
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            foreach (int sid in sids)
+            {
+                IntPtr h = WTSOpenServer(null);
+                bool ok = false;
+                try { ok = WTSLogoffSession(h, sid, false); } catch { }
+                int err = Marshal.GetLastWin32Error();
+                try { WTSCloseServer(h); } catch { }
+                W_("guestkey stale in session " + sid + " -> WTSLogoffSession " + (ok ? "ok" : ("failed " + err)));
+                any = true;
+            }
+            if (any)
+            {
+                // 等旧进程真正退出（最多 5s），否则文件仍被锁。
+                int deadline = Environment.TickCount + 5000;
+                while (Environment.TickCount < deadline)
+                {
+                    bool left = false;
+                    foreach (var p in Process.GetProcessesByName("guestkey"))
+                    {
+                        try { if (p.SessionId != mySid) left = true; } catch { }
+                        finally { try { p.Dispose(); } catch { } }
+                    }
+                    if (!left) break;
+                    Thread.Sleep(200);
+                }
+            }
+        }
+        catch (Exception e) { W_("guestkey logoff stale sessions failed " + e.GetType().Name + " " + e.Message); }
+        return any;
+    }
+
     static void DeployGuestKey()
     {
         try
@@ -4629,18 +4744,46 @@ static class P
                 catch { needCopy = true; }
             }
             if (!needCopy) { W_("guestkey up to date tag=" + GuestKeyBuildTag); ProbeGuestKeyVersion(); return; }
+
+            // f70（通用自动升级，无需用户重装/逐台处理）：旧版 guestkey 还在子会话里跑时，
+            // 镜像文件被锁 → 以前 File.Copy 失败后只写日志，旧会话永远跑老 guestkey，
+            // 没有 DIALOGGUARD，弹窗一直留在虚拟桌面中央。删插件重装也没用——旧子会话还在。
+            // 现在：先注销跑着旧 guestkey 的子会话（释放文件锁），再覆盖部署；下次 Connect
+            // 会新建子会话，Startup 快捷方式自然拉起新版 guestkey。
+            LogoffStaleGuestKeySessions();
+
+            bool copied = false;
+            string how = "";
             try
             {
                 File.Copy(src, DeployedGuestKey, true);
-                File.WriteAllText(GuestKeyVersionFile, GuestKeyBuildTag, new UTF8Encoding(false));
-                W_("guestkey deployed to " + DeployedGuestKey + " tag=" + GuestKeyBuildTag + " (was '" + haveVer + "')");
+                copied = true; how = "copy";
             }
-            catch (Exception e)
+            catch (Exception e1)
             {
-                // 最常见原因：子会话里那个 guestkey.exe 正在跑（镜像文件被锁）。
-                W_("guestkey copy failed (" + e.GetType().Name + ": " + e.Message + ") - old copy in use; updated file takes effect after the child session logs in again");
+                // 兜底：Windows 允许重命名正在运行的 exe（只是不能覆盖/删除），
+                // 把旧镜像改名后把新文件放到原路径；旧进程随注销退出，下次登录用新文件。
+                try
+                {
+                    if (File.Exists(DeployedGuestKey))
+                    {
+                        string old = DeployedGuestKey + ".old-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+                        File.Move(DeployedGuestKey, old);
+                    }
+                    File.Copy(src, DeployedGuestKey, true);
+                    copied = true; how = "rename-old-then-copy";
+                }
+                catch (Exception e2)
+                {
+                    W_("guestkey copy failed (" + e1.GetType().Name + ": " + e1.Message + "; fallback " + e2.GetType().Name + ": " + e2.Message + ") - old copy still in use");
+                }
             }
-            ProbeGuestKeyVersion();
+            if (copied)
+            {
+                File.WriteAllText(GuestKeyVersionFile, GuestKeyBuildTag, new UTF8Encoding(false));
+                W_("guestkey deployed to " + DeployedGuestKey + " tag=" + GuestKeyBuildTag + " (was '" + haveVer + "', " + how + ")");
+            }
+            else ProbeGuestKeyVersion();
         }
         catch (Exception e) { W_("guestkey deploy failed " + e.GetType().Name + " " + e.Message); }
     }
