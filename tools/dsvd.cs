@@ -520,6 +520,68 @@ static class P
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
     static extern void SetCurrentProcessExplicitAppUserModelID(string appId);
     const string HostAumid = "electron.app.DeepSeek Harness";
+
+    /// <summary>
+    /// f69：动态读取任务栏上「正在运行的 DSH」按钮的真实 AppUserModelID。
+    /// <para>
+    /// 背景（150% DPI 的「三口一头牛」截图）：任务栏上出现两个鲸鱼图标 —— 左边高亮的
+    /// 运行组（DSH 本体）和右边固定的旧快捷方式组。宿主硬编码的 HostAumid 只和那个
+    /// 固定快捷方式一致，小屏放大成窗口模式后宿主带着 APPWINDOW 出现在任务栏，就落进
+    /// 了「固定快捷方式」那一组，和正在运行的 DSH 分成了两个按钮。
+    /// </para>
+    /// <para>
+    /// 修法：Win11 任务栏的 UIA 树里，每个任务栏按钮的 AutomationId 就是
+    /// 「Appid: &lt;真实 AUMID&gt;」（本机实测：DeepSeek Harness 运行按钮 →
+    /// "Appid: electron.app.DeepSeek Harness"；已固定按钮的名字里带「已固定」/
+    /// "pinned"）。启动时（尚未创建任何窗口之前）遍历任务栏，找到名字含
+    /// "DeepSeek Harness" 且不是「已固定」的运行按钮，取它的 Appid 作为本进程 AUMID，
+    /// 这样任何机器上都能和 DSH 正在运行的那一组合并。找不到/读不到时回退 HostAumid。
+    /// </para>
+    /// </summary>
+    static string ResolveHostAumidFromTaskbar()
+    {
+        try
+        {
+            var root = System.Windows.Automation.AutomationElement.RootElement;
+            if (root == null) return null;
+            var trayCond = new System.Windows.Automation.PropertyCondition(
+                System.Windows.Automation.AutomationElement.ClassNameProperty, "Shell_TrayWnd");
+            var tray = root.FindFirst(System.Windows.Automation.TreeScope.Children, trayCond);
+            if (tray == null) return null;
+            var all = tray.FindAll(System.Windows.Automation.TreeScope.Descendants,
+                System.Windows.Automation.Condition.TrueCondition);
+            string fallback = null;
+            foreach (System.Windows.Automation.AutomationElement e in all)
+            {
+                try
+                {
+                    string cls = e.Current.ClassName ?? "";
+                    if (cls.IndexOf("TaskListButton", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string aid = e.Current.AutomationId ?? "";
+                    if (!aid.StartsWith("Appid: ", StringComparison.OrdinalIgnoreCase)) continue;
+                    string appid = aid.Substring(7).Trim();
+                    if (appid.Length == 0) continue;
+                    string name = e.Current.Name ?? "";
+                    if (name.IndexOf("DeepSeek Harness", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    // 已固定（没有在运行）的快捷方式按钮：它的 AUMID 可能正是旧的、和运行组对不上的那个，跳过。
+                    if (name.IndexOf("已固定", StringComparison.Ordinal) >= 0) continue;
+                    if (name.IndexOf("pinned", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    // 运行中的按钮名形如「DeepSeek Harness - 1 个运行窗口」/ "... - 1 running window"。
+                    if (name.IndexOf("运行窗口", StringComparison.Ordinal) >= 0
+                        || name.IndexOf("running window", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return appid;
+                    if (fallback == null) fallback = appid;
+                }
+                catch { }
+            }
+            return fallback;
+        }
+        catch (Exception e)
+        {
+            try { W_("aumid uia resolve failed " + e.GetType().Name + " " + e.Message); } catch { }
+            return null;
+        }
+    }
     /* f58：图标总开关（一行可回滚）。
          false = 不加载 dsh.ico、不设 form.Icon、form.ShowIcon=false、不发 WM_SETICON（0x80），
                  且 build 脚本不再 /win32icon:dsh.ico（exe 不再嵌鲸鱼图标）。
@@ -548,7 +610,17 @@ static class P
         try { timeBeginPeriod(1); } catch { }
         try { File.Delete(LogPath); } catch { }
         try { File.Delete(HideFlag); } catch { }
-        try { SetCurrentProcessExplicitAppUserModelID(HostAumid); } catch (Exception e) { W_("aumid failed " + e.Message); }
+        // f69：不再只信硬编码的 HostAumid —— 从任务栏上正在运行的 DSH 按钮动态取真实 AUMID，
+        // 任何机器上本进程都跟 DSH 的运行组进同一格（回退 HostAumid）。
+        string hostAumid = HostAumid;
+        try
+        {
+            string resolvedAumid = ResolveHostAumidFromTaskbar();
+            if (!string.IsNullOrEmpty(resolvedAumid)) hostAumid = resolvedAumid;
+            W_("f69 aumid=" + hostAumid + (hostAumid == HostAumid ? " (default)" : " (resolved from taskbar DSH button)"));
+        }
+        catch (Exception e) { W_("aumid resolve failed " + e.Message); }
+        try { SetCurrentProcessExplicitAppUserModelID(hostAumid); } catch (Exception e) { W_("aumid failed " + e.Message); }
 
         bool probe = false;
         bool startHidden = false;
@@ -3423,8 +3495,8 @@ static class P
                 {
                     // 先把快照抓下来；底图要等宿主隐藏后再抓，避免把大窗自己拍进背景。
                     // f64：动画画布只铺「大窗 ∪ 小屏」的包围盒，不再 Union(..., WorkingArea)。
-                    // 旧画布铺满整个工作区，缩回小屏时整块屏幕都被一张 TOPMOST 截图盖住
-                    // 重绘——用户看到的「缩回小屏又整屏缩放一下 / 残影」。
+                    // f69：画布只是逐像素 alpha 分层窗的透明底板（覆盖层只画移动中的快照帧，
+                    // 帧以外完全透明），后面的 DSH/桌面保持实时清晰，不再发糊、不再出现矩形「框」。
                     animCanvas = Rectangle.Union(srcBig, target);
                     animCanvas.Inflate(4, 4);
                     animCanvas = Rectangle.Intersect(animCanvas, SystemInformation.VirtualScreen);
@@ -5292,9 +5364,9 @@ static class P
                 Rectangle to = VisibleFrame(form);
                 if (to.Width < 2 || to.Height < 2) to = target;
                 // f64：动画画布只铺「起点 ∪ 终点」的包围盒，不再 Union(..., WorkingArea)。
-                // 旧画布铺满整个工作区并抓整屏底图（opaque=true），每次放大都会有一张
-                // 全屏 TOPMOST 截图层盖住整个桌面再重绘——用户看到的「整个屏幕被缩放一下」。
-                // 画布收小到包围盒后，动画只影响 from→to 经过的矩形区域，屏幕其余部分零改动。
+                // f69：不再抓整块屏幕底图铺不透明 backdrop（DPI-unaware 进程在 150% 缩放下
+                // 底图被二次重采样发糊，canvas 边界就是用户看到的矩形「框」）。覆盖层改为
+                // 逐像素 alpha 分层窗，只画缩放中的快照帧，帧以外完全透明，后面屏幕零改动。
                 animCanvas = Rectangle.Union(from, to);
                 animCanvas.Inflate(4, 4);
                 animCanvas = Rectangle.Intersect(animCanvas, SystemInformation.VirtualScreen);
@@ -6132,16 +6204,44 @@ class TitleDblHook : NativeWindow
 class SnapshotOverlay : Form
 {
     Bitmap frame;
-    Bitmap backdrop;
     Rectangle canvasRect;
     Rectangle drawAbs;
     int cornerRadius;
-    bool opaqueCanvas;
+    Rectangle revealStripAbs;   // f69：标题栏卷帘已露出的区域（逐像素 alpha 下等价于旧版窗口 Region 挖洞）
     public bool ClickThrough;
+
+    // ---- f69：逐像素 alpha 分层窗（UpdateLayeredWindow）资源，复用 CursorOverlay 的已验证通路 ----
+    IntPtr memDc, dibHbm, dibBits;
+    Bitmap frameBmp;            // 包在 DIB 内存上的 32bpp 预乘 alpha 画布（GDI+ 直接画进去，ULW 读同一块内存）
+    Graphics frameG;
+    int surfW, surfH;
 
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER pbmi, uint usage, out IntPtr bits, IntPtr hSection, uint offset);
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dstDc, ref POINT dst, ref SIZE2 size, IntPtr srcDc, ref POINT src, int key, ref BLEND blend, int flags);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct SIZE2 { public int CX, CY; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+    [StructLayout(LayoutKind.Sequential)] struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth, biHeight;
+        public ushort biPlanes, biBitCount;
+        public uint biCompression, biSizeImage;
+        public int biXPelsPerMeter, biYPelsPerMeter;
+        public uint biClrUsed, biClrImportant;
+    }
+
     const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010;
+    const int WS_EX_LAYERED = 0x00080000, WS_EX_TRANSPARENT = 0x00000020,
+              WS_EX_TOOLWINDOW = 0x00000080, WS_EX_NOACTIVATE = 0x08000000;
 
     SnapshotOverlay(Bitmap bmp)
     {
@@ -6150,21 +6250,15 @@ class SnapshotOverlay : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
-        // 透明色键：画布固定铺满工作区，只有帧矩形里画快照，其余区域直接透出桌面。
-        // 不能用 Opacity，Opacity 和 TransparencyKey 同时存在时未绘制区域会变黑。
-        BackColor = Color.Magenta;
-        TransparencyKey = Color.Magenta;
+        BackColor = Color.Black;
         DoubleBuffered = true;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
     }
 
     /// <summary>
     /// f65：本进程是 DPI-unaware（见 DpiFix）。WinForms/Graphics 的坐标是逻辑像素，
-    /// 而 CopyFromScreen 底层 BitBlt 直接按物理像素抓屏：在 150% 缩放的显示器上按
-    /// 逻辑坐标抓屏会抓到偏移 1.5 倍的错误区域，且抓回来的物理分辨率位图画进同样
-    /// 被 DWM 放大 1.5 倍的覆盖层窗口时又被拉伸一次 → 动画期间底图变成 1.5 倍大的
-    /// 巨型文字残影。正确做法：按物理矩形抓一张物理分辨率截图，再高质量缩回逻辑
-    /// 尺寸的位图。100% 缩放时与原逻辑完全一致。
+    /// 而 CopyFromScreen 底层 BitBlt 直接按物理像素抓屏：用来把物理分辨率截图缩回逻辑尺寸。
+    /// （f69 起动画层不再抓整块屏幕底图，此函数只服务于 FromScreen 截图降级路径。）
     /// </summary>
     static void CopyScreenTo(Graphics g, Rectangle logicalSrc, Rectangle destLogical)
     {
@@ -6243,14 +6337,18 @@ class SnapshotOverlay : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= 0x08000000 | 0x00000080;
-            if (ClickThrough) cp.ExStyle |= 0x00000020; // WS_EX_TRANSPARENT：静态切片不挡鼠标
+            // f69：WS_EX_LAYERED + UpdateLayeredWindow 逐像素 alpha；不再用 TransparencyKey 色键
+            //（色键边缘只能硬裁、会被洋红/白线污染，所以旧版才被迫铺不透明底图）。
+            cp.ExStyle |= WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            if (ClickThrough) cp.ExStyle |= WS_EX_TRANSPARENT;
             return cp;
         }
     }
 
-    public void ShowNoActivate(Form owner) {
+    public void ShowNoActivate(Form owner)
+    {
         Show();
+        PushLayered();
         // Show() 后 DWM/owner 变化可能把分层窗口压到别的置顶窗后面（例如豆包工作台）。
         // 动画必须始终压在普通窗口之上，这里再明确抬一次 TOPMOST。
         try { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x0040); } catch { }
@@ -6263,40 +6361,25 @@ class SnapshotOverlay : Form
     }
 
     /// <summary>
-    /// opaque=true 时整块画布先拍一张屏幕底图并铺满，动画帧只在上面缩放。
-    /// 这样动画期间画布是不透明的，不会因为透明色键/DWM 边缘出现白线、粉边或
-    /// 后面窗口的花屏；调用方必须先把宿主 SW_HIDE 再调用，底图里才不会有宿主。
+    /// f69：动画覆盖层改成逐像素 alpha 的透明画布，只画「正在缩放/移动的那张快照帧」，
+    /// 帧以外的像素 alpha=0 —— 后面的 DSH 窗口/桌面完全不被覆盖，保持实时清晰。
+    /// <para>
+    /// 旧版（f64/f65）在 opaque=true 时先抓一张 canvas 大小的屏幕底图铺满整块画布：本进程是
+    /// DPI-unaware，150% 缩放机上底图被「物理抓屏 → 缩回逻辑 → DWM 再放大 1.5 倍」二次重采样，
+    /// 整块区域发糊，而且 canvas 边界（比实时背景糊一截）就是用户看到的那个矩形「框」。
+    /// 现在完全不抓底图，也不动后面的屏幕。
+    /// </para>
+    /// opaque 参数保留仅为兼容调用点，已无实际作用（始终按逐像素 alpha 合成）。
     /// </summary>
     public void PrepareForAnimation(Rectangle canvas, Rectangle firstFrame, bool show, bool opaque)
     {
         if (canvas.Width < 2 || canvas.Height < 2 || firstFrame.Width < 2 || firstFrame.Height < 2) return;
         canvasRect = canvas;
         drawAbs = firstFrame;
-        opaqueCanvas = opaque;
-        if (opaque)
-        {
-            // 必须在 Show 之前关掉色键；句柄已创建后再改会失效。
-            TransparencyKey = Color.Empty;
-            BackColor = Color.Black;
-            try
-            {
-                if (backdrop != null) backdrop.Dispose();
-                backdrop = new Bitmap(canvas.Width, canvas.Height, PixelFormat.Format32bppRgb);
-                using (var g = Graphics.FromImage(backdrop))
-                    CopyScreenTo(g, canvas, new Rectangle(0, 0, canvas.Width, canvas.Height));
-            }
-            catch
-            {
-                if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
-                opaqueCanvas = false;
-                BackColor = Color.Magenta;
-                TransparencyKey = Color.Magenta;
-            }
-        }
+        revealStripAbs = Rectangle.Empty;
         Bounds = canvas;
         if (show && !Visible) ShowNoActivate(null);
-        Invalidate();
-        Update();
+        RenderAndPush();
     }
 
     public void SetFrameRect(Rectangle abs, int radius = 0)
@@ -6304,87 +6387,153 @@ class SnapshotOverlay : Form
         if (abs.Width < 2 || abs.Height < 2) return;
         drawAbs = abs;
         cornerRadius = Math.Max(0, radius);
-        // 不要只 Invalidate(old ∪ new)：透明色键窗在快速放大时，局部无效区会让
-        // 某一帧只重画出一条/几条画面，用户看到的就是“几道白东西乱闪”。
-        // 动画只有 300~400ms，整张画布重画最稳，彻底消除缺帧和残影。
-        Invalidate();
-        Update();
+        // 直接重绘 + UpdateLayeredWindow：整张画布每帧清成透明再画新帧，不存在局部无效区的残影/缺帧。
+        RenderAndPush();
     }
 
     /// <summary>
-    /// 把本层的一块屏幕矩形裁掉，让下面真实窗口露出来（f26 标题栏卷帘）。
-    /// <para>
-    /// 色键窗体不能靠 Opacity 渐隐（Unpainted 区域会变黑，见构造函数注释），
-    /// 所以只能用窗口 Region：Region 只排除这一块，其余画布保持不透明，
-    /// 因此动画期间既不会露出黑块也不会露白条。
-    /// </para>
+    /// f69：标题栏卷帘。旧版用窗口 Region 把这条矩形从画布里裁掉；逐像素 alpha 下
+    /// 改为在渲染时把这块区域排除在帧绘制之外（透明），下面真实的标题栏自然透出来。
     /// </summary>
     public void SetRevealStrip(Rectangle stripAbs)
     {
         try
         {
-            if (!IsHandleCreated || Width < 2 || Height < 2) return;
-            if (canvasRect.Width < 2 || canvasRect.Height < 2) return;   // 没铺过画布就别裁
-            var full = new Rectangle(0, 0, Width, Height);
-            var cut = Rectangle.Intersect(
-                new Rectangle(stripAbs.X - canvasRect.X, stripAbs.Y - canvasRect.Y, stripAbs.Width, stripAbs.Height),
-                full);
-            if (cut.Width < 1 || cut.Height < 1) return;
-            if (cut.Width >= full.Width && cut.Height >= full.Height) return;   // 整层裁掉无意义
-            var nr = new Region(full);
-            nr.Exclude(cut);
-            var old = Region;
-            Region = nr;                 // SetWindowRgn 会接管内部 HGDIOBJ 句柄
-            // 不在这里 Dispose(nr)：WinForms 会把 Region 对象存下来，句柄重建时要再用一次；
-            // 下一次换 Region 或 ClearReveal 时才释放上一份托管包装。
-            if (old != null) old.Dispose();
+            if (!IsHandleCreated || canvasRect.Width < 2 || canvasRect.Height < 2) return;
+            revealStripAbs = stripAbs;
+            RenderAndPush();
         }
         catch { }
     }
 
-    /// <summary>还原整块画布（清掉 f26 卷帘留下的裁剪区）。</summary>
+    /// <summary>还原整块画布（清掉卷帘留下的裁剪区）。</summary>
     public void ClearReveal()
     {
         try
         {
-            var old = Region;
-            if (old == null) return;
-            Region = null;
-            old.Dispose();
+            if (revealStripAbs.IsEmpty) return;
+            revealStripAbs = Rectangle.Empty;
+            if (Visible) RenderAndPush();
         }
         catch { }
     }
 
-    protected override void OnPaintBackground(PaintEventArgs e)
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) { }
+
+    bool EnsureSurface(int w, int h)
     {
-        using (var bg = new SolidBrush(opaqueCanvas ? Color.Black : Color.Magenta)) e.Graphics.FillRectangle(bg, e.ClipRectangle);
+        if (w < 1 || h < 1) return false;
+        if (surfW == w && surfH == h && frameG != null && dibBits != IntPtr.Zero) return true;
+        ReleaseSurface();
+        IntPtr screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) return false;
+        try
+        {
+            memDc = CreateCompatibleDC(screen);
+            if (memDc != IntPtr.Zero)
+            {
+                var bi = new BITMAPINFOHEADER();
+                bi.biSize = 40;
+                bi.biWidth = w;
+                bi.biHeight = -h;          // 负高度 = top-down
+                bi.biPlanes = 1;
+                bi.biBitCount = 32;
+                bi.biCompression = 0;      // BI_RGB
+                IntPtr bits;
+                IntPtr hbm = CreateDIBSection(screen, ref bi, 0, out bits, IntPtr.Zero, 0);
+                if (hbm != IntPtr.Zero && bits != IntPtr.Zero)
+                {
+                    dibHbm = hbm;
+                    dibBits = bits;
+                    SelectObject(memDc, dibHbm);
+                    // 32bpp 预乘 alpha（PArgb）：GDI+ 直接画进 DIB 内存，ULW 读同一块
+                    frameBmp = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, dibBits);
+                    frameG = Graphics.FromImage(frameBmp);
+                    surfW = w; surfH = h;
+                }
+            }
+        }
+        catch { }
+        finally { ReleaseDC(IntPtr.Zero, screen); }
+        if (surfW != w || surfH != h || frameG == null || dibBits == IntPtr.Zero)
+        {
+            ReleaseSurface();
+            return false;
+        }
+        return true;
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    void ReleaseSurface()
     {
-        using (var bg = new SolidBrush(opaqueCanvas ? Color.Black : Color.Magenta)) e.Graphics.FillRectangle(bg, e.ClipRectangle);
-        if (opaqueCanvas && backdrop != null)
+        try { if (frameG != null) { frameG.Dispose(); frameG = null; } } catch { }
+        try { if (frameBmp != null) { frameBmp.Dispose(); frameBmp = null; } } catch { }
+        try { if (memDc != IntPtr.Zero) { DeleteDC(memDc); memDc = IntPtr.Zero; } } catch { }
+        try { if (dibHbm != IntPtr.Zero) { DeleteObject(dibHbm); dibHbm = IntPtr.Zero; } } catch { }
+        dibBits = IntPtr.Zero;
+        surfW = 0; surfH = 0;
+    }
+
+    void RenderAndPush()
+    {
+        if (!IsHandleCreated) return;
+        int w = canvasRect.Width, h = canvasRect.Height;
+        if (w < 2 || h < 2) return;
+        if (!EnsureSurface(w, h)) return;
+        try
         {
-            e.Graphics.DrawImageUnscaled(backdrop, 0, 0);
+            frameG.ResetClip();
+            frameG.Clear(Color.Transparent);
+            if (frame != null && !drawAbs.IsEmpty && drawAbs.Width > 1 && drawAbs.Height > 1)
+            {
+                int x = drawAbs.X - canvasRect.X, y = drawAbs.Y - canvasRect.Y;
+                var dest = new Rectangle(x, y, Math.Max(2, drawAbs.Width), Math.Max(2, drawAbs.Height));
+                frameG.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                frameG.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                frameG.SmoothingMode = SmoothingMode.AntiAlias;
+                // 先按画布全集裁剪；标题栏卷帘时挖掉落帘条带（该条带保持全透明，露出下面的真实标题栏）
+                using (var clip = new Region(new Rectangle(0, 0, w, h)))
+                {
+                    if (!revealStripAbs.IsEmpty)
+                    {
+                        var cut = Rectangle.Intersect(
+                            new Rectangle(revealStripAbs.X - canvasRect.X, revealStripAbs.Y - canvasRect.Y,
+                                          revealStripAbs.Width, revealStripAbs.Height),
+                            new Rectangle(0, 0, w, h));
+                        if (cut.Width > 0 && cut.Height > 0 && !(cut.Width >= w && cut.Height >= h))
+                            clip.Exclude(cut);
+                    }
+                    frameG.SetClip(clip, CombineMode.Replace);
+                }
+                if (cornerRadius > 0)
+                {
+                    using (var path = RoundedRect(dest, Math.Min(cornerRadius, Math.Min(dest.Width, dest.Height) / 2)))
+                        frameG.SetClip(path, CombineMode.Intersect);
+                }
+                frameG.DrawImage(frame, dest);
+                frameG.ResetClip();
+            }
+            frameG.Flush(FlushIntention.Sync);
         }
-        if (frame == null || drawAbs.IsEmpty) return;
-        int x = drawAbs.X - canvasRect.X, y = drawAbs.Y - canvasRect.Y;
-        var dest = new Rectangle(x, y, Math.Max(1, drawAbs.Width), Math.Max(1, drawAbs.Height));
-        e.Graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-        e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        // 关键：色键窗体不能把图像边缘和洋红背景做抗锯齿混合，否则每一帧四周都会
-        // 出现一圈粉/白细线，动画一闪一闪像花屏。先用硬裁剪裁到帧矩形，再把图像
-        // 画大 1px 保证边缘完全覆盖裁剪区，边缘就不会和背景混色。
-        e.Graphics.SetClip(dest);
-        if (cornerRadius > 0)
+        catch { }
+        PushLayered();
+    }
+
+    void PushLayered()
+    {
+        if (!IsHandleCreated || memDc == IntPtr.Zero || surfW < 2 || surfH < 2) return;
+        IntPtr screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) return;
+        try
         {
-            using (var path = RoundedRect(dest, Math.Min(cornerRadius, Math.Min(dest.Width, dest.Height) / 2)))
-                e.Graphics.SetClip(path, CombineMode.Intersect);
+            var dst = new POINT(); dst.X = canvasRect.X; dst.Y = canvasRect.Y;
+            var src = new POINT(); src.X = 0; src.Y = 0;
+            var size = new SIZE2(); size.CX = surfW; size.CY = surfH;
+            var blend = new BLEND(); blend.Op = 0; blend.Flags = 0; blend.Alpha = 255; blend.Format = 1;
+            UpdateLayeredWindow(Handle, screen, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
         }
-        var overscan = dest;
-        overscan.Inflate(1, 1);
-        e.Graphics.DrawImage(frame, overscan);
-        e.Graphics.ResetClip();
+        catch { }
+        finally { ReleaseDC(IntPtr.Zero, screen); }
     }
 
     static GraphicsPath RoundedRect(Rectangle r, int rad)
@@ -6402,9 +6551,9 @@ class SnapshotOverlay : Form
 
     public void Dismiss()
     {
-        // 先 Hide 再清裁剪区：反过来的话会有一帧把整张冻结画面重新盖到标题栏上。
+        // 先 Hide 再清状态：反过来的话会有一帧把整张冻结画面重新盖到标题栏上。
         try { Hide(); } catch { }
-        try { ClearReveal(); } catch { }
+        try { revealStripAbs = Rectangle.Empty; } catch { }
         try { Close(); } catch { }
     }
 
@@ -6436,8 +6585,8 @@ class SnapshotOverlay : Form
     {
         if (disposing)
         {
+            try { ReleaseSurface(); } catch { }
             if (frame != null) { frame.Dispose(); frame = null; }
-            if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
         }
         base.Dispose(disposing);
     }
