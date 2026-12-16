@@ -168,6 +168,11 @@
 - 仓库：<https://github.com/Jackson-118/dsh-virtual-desktop>
 - 问题反馈：<https://github.com/Jackson-118/dsh-virtual-desktop/issues>
 
+## 声明
+
+- 本插件为非官方开源项目，与 DeepSeek、Microsoft 无关联。
+- Windows、Microsoft Edge 等商标归其各自所有者。
+
 ## 许可
 
 MIT © Jackson-118
