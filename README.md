@@ -1,7 +1,5 @@
 # DSH 虚拟桌面
 
-> **暂停发布：当前版本存在严重问题，请勿安装。** 修复完成前不会重新提供安装方式。
-
 > 在 DSH 里开一块真正的 Windows 第二桌面。
 
 `dsh-virtual-desktop` 是 DSH 的 Windows 虚拟桌面插件。它使用 Windows 自带的**子会话**（`ConnectToChildSession`）在同一台电脑上再开一个桌面：同一块磁盘、同一套已安装软件、同一套用户配置；画面由本机 RDP 控件实时渲染，鼠标键盘直接进入子会话，主桌面可以继续正常使用。
@@ -24,7 +22,7 @@
 | --- | --- |
 | 操作系统 | Windows 10 / 11 x64 |
 | 系统版本 | **建议 Windows 专业版 / 企业版**，并已开启「远程桌面」 |
-| DSH | DSH Desktop 0.3.0-rc.2（兼容 0.2.0-rc.2 及以上、0.3.0 之前的版本） |
+| DSH | DSH Desktop 0.3.0-rc.2（兼容 0.2.0-rc.2 及以上、0.4.0 之前的版本） |
 | 账户 | 首次使用需要输入一次 Windows 账户密码 |
 | 运行时 | 不需要额外安装 Node.js、Python 或运行库 |
 
@@ -32,7 +30,20 @@
 
 ## 安装
 
-当前版本暂停发布，不提供安装。修复完成并重新发布后，会在这里更新安装方式。
+1. 打开 DSH，进入左侧「插件」页。
+2. 点击右上角「+ 添加插件」。
+3. 在「包名或地址」里填入本仓库地址：
+
+   ```
+   https://github.com/Jackson-118/dsh-virtual-desktop
+   ```
+
+4. 点击「安装」，等 DSH 自动拉取仓库并把插件加入列表。
+5. 安装完成后**重启 DSH**，在插件页确认 `@manbaout-08/dsh-virtual-desktop` 已启用。
+
+> **关于 Git**：DSH 从 GitHub 仓库地址安装插件时需要用 `git` 命令拉取。若 DSH 提示找不到 git，请先安装 Git for Windows，并确保 `git` 在系统 `PATH` 中（安装时选默认的「Git from the command line and also from 3rd-party software」即可），然后再重新添加。
+
+> **从哪里装才不会缺文件**：请通过上面的 GitHub 仓库地址（或之后的 npm 包名）让 DSH 自己安装，插件文件由 DSH 放在它的 `node_modules` 里统一管理。不要手动把仓库复制到 `C:\Users\你的用户名\.dsh\plugins\` 再用本地目录方式安装 —— 那个目录一旦被移动或清理，DSH 就会报 `ENOENT: no such file or directory, open '...\.dsh\plugins\dsh-virtual-desktop\index.js'`。如果已经遇到这个报错：先在插件页卸载旧条目，再按上面的步骤用 GitHub 地址重新安装一次即可，之后不会再出现。
 
 ### 安装后确认
 

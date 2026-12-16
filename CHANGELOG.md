@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布 · f68（2026-12-16 安装方式与兼容范围；让其他用户可直接从 DSH 插件页安装）
+
+- **DSH 插件页「添加插件」填写 GitHub 仓库地址即可安装**（README）：删除「暂停发布」提示，补全安装步骤——DSH 左侧「插件」→「+ 添加插件」→ 填 `https://github.com/Jackson-118/dsh-virtual-desktop` → 安装 → 重启 DSH。实测用 DSH Desktop 0.3.0-rc.2 自带的 pnpm 11.28.5 执行 `pnpm add https://github.com/Jackson-118/dsh-virtual-desktop` 可正常拉取并安装为 `github:Jackson-118/dsh-virtual-desktop`，`files` 清单内的 `index.js`/`client.js`/`cordis.patch.yml`/`tools` 下全部 exe、光标、图标与 `locale` 都在包内，DSH 侧无需任何手工复制。
+- **兼容范围放宽到 DSH 0.4.0 之前**（`package.json`）：`engines.dsh`、`dsh.compatibility.dsh` 与 `@deepseek-ai/dsh-tools` peer/dev 依赖由 `>=0.2.0-rc.2 <0.3.0` 改为 `>=0.2.0-rc.2 <0.4.0`。DSH 的兼容判定带 `includePrerelease`（已用 DSH 内置 semver 验证 0.3.0-rc.2 对旧范围也判满足），但 0.3.0 正式版发布后旧范围会拒绝加载；放宽后 0.2.x 与 0.3.x 都可安装，0.4.0 起再按实际适配调整。
+- **常见问题：`ENOENT ...\.dsh\plugins\dsh-virtual-desktop\index.js` / `package.json`**（README）：这是把仓库手动放到 `~\.dsh\plugins\` 再用「本地目录」方式安装后，该目录被移动/删除造成的，profile 里残留的 `file:`/`link:` 依赖指向不存在的路径；与插件代码无关。文档说明改用 GitHub 仓库地址（或 npm 包名）安装即可避免，已遇到则在插件页卸载旧条目后重新按 GitHub 地址添加。
+
 ## 未发布 · f67（2026-12-16 150% 机器新截图取证后修复；暂停发布中）
 
 - **虚拟桌面正中间弹「`pdfaccountsvr.exe - Application Error`：应用程序无法正常启动(0xc0000142)。请单击“确定”关闭应用程序。」**（`tools/guestkey.cs` + tag `f67-dialog`）：截图（2559×1599，150% 机宽窗深色 DSH 中虚拟桌面居中）可见是某开机启动 exe 在子会话里 DLL 初始化失败（0xc0000142）后 Windows shell 弹出的标准错误对话框，与 f66 的 CrossDeviceResume 同属「子会话登录启动项失败弹框」，但 f66 的规则只认 `Client.CBS`/`CrossDeviceResume` 标题 + 「无法访问指定设备」正文，抓不到这一类。
