@@ -787,6 +787,8 @@ export function apply(ctx) {
     const entry = {
       kind: 'exact',
       path,
+      // 显式声明需要 DSH 登录态：与 DSH >= 0.2.2-rc.2 的默认准入一致，避免被目录判为未接入准入的公开路由。
+      auth: 'required',
       handler: async (req, res) => {
         if (!isLoopback(req.socket?.remoteAddress ?? '')) return json(res, 403, { ok: false, error: 'loopback-only' })
         // f77：DSH webServer 的 exact 路由只按 path 去重，同一路径的 GET/POST 必须

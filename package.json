@@ -1,6 +1,6 @@
 {
   "name": "@manbaout-08/dsh-virtual-desktop",
-  "version": "0.5.36",
+  "version": "0.5.37",
   "description": "在 DSH 里开一块真正的 Windows 第二桌面：同一台电脑、同一套软件，画面和键鼠都隔离在子会话里。",
   "type": "module",
   "main": "index.js",
@@ -54,14 +54,14 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": ">=0.2.0-rc.2 <0.4.0",
+    "dsh": ">=0.2.3 <0.4.0",
     "node": ">=20.18"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.4.0"
+    "@deepseek-ai/dsh-tools": ">=0.2.3 <0.4.0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.4.0"
+    "@deepseek-ai/dsh-tools": ">=0.2.3 <0.4.0"
   },
   "publishConfig": {
     "access": "public"
@@ -75,7 +75,7 @@
       "immediately": true
     },
     "compatibility": {
-      "dsh": ">=0.2.0-rc.2 <0.4.0",
+      "dsh": ">=0.2.3 <0.4.0",
       "profiles": [
         "desktop"
       ],

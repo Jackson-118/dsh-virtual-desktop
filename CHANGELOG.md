@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.37（2026-12-17 显式接入 DSH HTTP 路由准入）
+
+- **背景**：awesome-dsh-plugin 收录条目因插件 `engines.dsh` 允许低于 0.2.3 的旧版 DSH 且 `webServer` 路由未显式声明准入策略，被维护者补了“注册了未接入 DSH 路由准入的 HTTP 路由”披露备注。
+- **改动**：`index.js` 的 `route()` 注册 entry 增加 `auth: 'required'`（与 DSH 0.3.0-rc.3 默认准入一致，并保留 handler 内 loopback 检查）；`package.json` 的 `engines.dsh`、`dsh.compatibility.dsh` 以及 `@deepseek-ai/dsh-tools` 依赖范围收紧为 `>=0.2.3 <0.4.0`；README 系统要求同步改为 `0.2.3` 及以上。
+- **不变**：`tools/dsvd.exe`、`tools/guestkey.exe`、`client.js` 和构建标签 `f80-multi` 未改，运行时行为不变。
+
 ## 未发布 · f81（2026-12-16 DSH 0.3.0-rc.3 重装 0.5.35 后：虚拟桌面弹 CrossDeviceResume 系统报错框、guestkey 没启动、腾讯电脑管家托盘跑到子会话）
 
 - **现象**：用户更新 DSH 后从插件页重装失败（`ERR_PNPM_GIT_RESOLVE_FAILED: 'git' 不是内部或外部命令` / GitHub 超时），助手改为 `dsh plugin --profile desktop add @manbaout-08/dsh-virtual-desktop@0.5.35` 从 npm 装回。重新打开虚拟桌面后弹出标题为 `C:\WINDOWS\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe` 的「Windows 无法访问指定设备、路径或文件」系统框，同时主桌面腾讯电脑管家托盘图标消失、跑到子会话。
